@@ -1,0 +1,234 @@
+name: Build iPadOS 17.7.11 APFS Data Seed
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-data-seed:
+    runs-on: macos-15
+    steps:
+      - name: Fetch OS DMG and create 1 GiB packed APFS Data seed
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          cd work
+          cat <<'PYEOF' > make_seed.py
+          import concurrent.futures, contextlib, hashlib, http.client, io, json, os, plistlib, shutil, stat, struct, subprocess, threading, time, urllib.error, urllib.request, zipfile
+          from pathlib import Path
+
+          URL = "https://updates.cdn-apple.com/2025SpringFCS/fullrestores/122-77166/DCA6CFE8-90E9-4B92-880D-3DE171798E40/iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw"
+          MEMBER = "044-76040-038.dmg"
+          EXPECTED_SHA = "3f99b859c9728379110b66657c7b15285bcb1925ad8b5726542e2cdcf8b1028d"
+          CHUNK = 8 << 20
+
+          class RangeFile(io.RawIOBase):
+              def __init__(self, url):
+                  self.url, self.position, self.cache, self._prefetch = url, 0, {}, None
+                  self.size = self._req()
+              def _req(self, start=None, end=None):
+                  headers = {'Accept-Encoding': 'identity'}
+                  if start is not None:
+                      headers['Range'] = f'bytes={start}-{end}'
+                  for attempt in range(5):
+                      try:
+                          req = urllib.request.Request(self.url, headers=headers, method='HEAD' if start is None else 'GET')
+                          with urllib.request.urlopen(req, timeout=120) as resp:
+                              if start is None:
+                                  return int(resp.headers['Content-Length'])
+                              data = resp.read(end - start + 1)
+                              if len(data) != end - start + 1:
+                                  raise OSError('short read')
+                              return data
+                      except Exception as e:
+                          if attempt == 4: raise
+                          time.sleep(2 ** attempt)
+              def readable(self): return True
+              def seekable(self): return True
+              def tell(self): return self.position
+              def seek(self, off, whence=0):
+                  self.position = {0: off, 1: self.position + off, 2: self.size + off}[whence]
+                  return self.position
+              def readinto(self, buf):
+                  want = min(len(buf), self.size - self.position)
+                  done = 0
+                  while done < want:
+                      idx, inside = divmod(self.position, CHUNK)
+                      if idx not in self.cache:
+                          s = idx * CHUNK
+                          e = min(s + CHUNK, self.size) - 1
+                          if len(self.cache) >= 4:
+                              self.cache.pop(next(iter(self.cache)))
+                          self.cache[idx] = self._req(s, e)
+                      d = self.cache[idx][inside:inside + want - done]
+                      buf[done:done + len(d)] = d
+                      done += len(d); self.position += len(d)
+                  return done
+
+          print("Opening remote IPSW...", flush=True)
+          rf = RangeFile(URL)
+          zf = zipfile.ZipFile(rf)
+          info = zf.getinfo(MEMBER)
+          print(f"Downloading {MEMBER} ({info.compress_size / (1<<20):.1f} MiB compressed, method={info.compress_type})...", flush=True)
+          # Find exact data offset in ZIP for parallel download (method 0 = STORED for iOS OS DMGs!)
+          with zf.open(MEMBER) as src:
+              data_start = rf.tell()
+          dmg_path = Path(MEMBER)
+          if info.compress_type == 0:
+              # Parallel 16-way range download!
+              total = info.file_size
+              def fetch_chunk(i):
+                  s = data_start + i * CHUNK
+                  e = min(s + CHUNK, data_start + total) - 1
+                  return i, rf._req(s, e)
+              nchunks = (total + CHUNK - 1) // CHUNK
+              digest = hashlib.sha256()
+              with dmg_path.open('wb') as out, concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
+                  futs = {}
+                  next_sub = 0
+                  for i in range(nchunks):
+                      while next_sub < nchunks and len(futs) < 32:
+                          futs[next_sub] = pool.submit(fetch_chunk, next_sub)
+                          next_sub += 1
+                      _, data = futs.pop(i).result()
+                      out.write(data)
+                      digest.update(data)
+                      if (i + 1) % 64 == 0 or i + 1 == nchunks:
+                          print(f"  {(i+1)*100/nchunks:.1f}%", flush=True)
+              assert digest.hexdigest() == EXPECTED_SHA, f"SHA mismatch: {digest.hexdigest()}"
+          else:
+              digest = hashlib.sha256()
+              with zf.open(MEMBER) as src, dmg_path.open('wb') as out:
+                  while b := src.read(CHUNK):
+                      out.write(b); digest.update(b)
+              assert digest.hexdigest() == EXPECTED_SHA
+          print("OS DMG verified!", flush=True)
+
+          os_mount = Path("os_mount")
+          os_mount.mkdir()
+          os_info = plistlib.loads(subprocess.check_output(
+              ['hdiutil', 'attach', '-nobrowse', '-readonly', '-noverify', '-noautofsck',
+               '-mountpoint', str(os_mount), '-plist', str(dmg_path)]))
+          os_dev = os_info['system-entities'][0]['dev-entry']
+
+          raw = Path("seed.cdr")
+          subprocess.run(['hdiutil', 'create', '-size', '1024m', '-layout', 'NONE', '-fs', 'APFS',
+                          '-volname', 'Data', '-type', 'UDTO', str(raw)], check=True)
+          data_mount = Path("data_mount")
+          data_mount.mkdir()
+          data_info = plistlib.loads(subprocess.check_output(
+              ['hdiutil', 'attach', '-nobrowse', '-owners', 'off',
+               '-mountpoint', str(data_mount), '-plist', str(raw)]))
+          data_dev = data_info['system-entities'][0]['dev-entry']
+          vol_dev = next(e['dev-entry'] for e in data_info['system-entities'] if e.get('mount-point') == str(data_mount.resolve()))
+          vol_info = plistlib.loads(subprocess.check_output(['diskutil', 'info', '-plist', vol_dev]))
+          vol_uuid = vol_info['VolumeUUID'].upper()
+          print(f"Created 1024 MiB APFS Data volume UUID={vol_uuid}", flush=True)
+
+          def merge(mount, home, name, values):
+              p = mount / home / 'Library/Preferences' / (name + '.plist')
+              p.parent.mkdir(parents=True, exist_ok=True)
+              c = plistlib.loads(p.read_bytes()) if p.is_file() else {}
+              c.update(values)
+              p.write_bytes(plistlib.dumps(c, fmt=plistlib.FMT_BINARY))
+              p.chmod(0o644)
+
+          try:
+              source = os_mount / 'private/var'
+              assert (os_mount / 'sbin/launchd').is_file() and source.is_dir()
+              for current, dirs, files in os.walk(source, followlinks=False):
+                  dirs[:] = [name for name in dirs if name != 'staged_system_apps']
+                  dest = data_mount / Path(current).relative_to(source)
+                  dest.mkdir(exist_ok=True)
+                  dest.chmod(stat.S_IMODE(Path(current).stat().st_mode))
+                  for name in list(dirs) + files:
+                      src, dst = Path(current) / name, dest / name
+                      if src.is_symlink():
+                          dst.symlink_to(os.readlink(src))
+                          if name in dirs: dirs.remove(name)
+                      elif src.is_file():
+                          shutil.copy2(src, dst)
+              extra_dirs = (
+                  'keybags', 'keybags/backup', 'mobile/tmp', 'tmp', 'run',
+                  'containers/Bundle', 'containers/Data', 'containers/Data/System',
+                  'containers/Data/Application', 'containers/Shared', 'containers/Shared/SystemGroup',
+                  'containers/Temp', 'PersonaVolumes', 'preboot', 'root', 'Library',
+                  'db', 'db/dslocal', 'db/dslocal/nodes', 'db/dslocal/nodes/Default',
+                  'db/dslocal/nodes/Default/users', 'db/dslocal/nodes/Default/groups',
+                  'db/dslocal/nodes/Default/config',
+                  'mobile/Library/Preferences', 'mobile/Library/Caches', 'mobile/Library/Logs',
+                  'mobile/Containers', 'mobile/Documents', 'mobile/Media',
+                  'log/com.apple.xpc.launchd', 'cores',
+              )
+              for d in extra_dirs:
+                  (data_mount / d).mkdir(parents=True, exist_ok=True)
+              (data_mount / 'tmp').chmod(0o1777)
+              # Skip Setup Assistant (Hello screen) + disable deep/compressed framebuffers
+              merge(data_mount, 'mobile', 'com.apple.purplebuddy', dict(
+                  SetupDone=True, SetupFinishedAllSteps=True, SetupVersion=11, daemonizeNeedsToRun=False))
+              merge(data_mount, 'mobile', 'com.apple.purplebuddy.notbackedup', {n: False for n in (
+                  'ShouldRunDiagnosticsMiniBuddy', 'ShouldRunHSA2MiniBuddy', 'ShouldRunKeychainSyncMiniBuddy',
+                  'ShouldRunMesaMiniBuddy', 'ShouldRunPaymentMiniBuddy', 'ShouldRunStandardMiniBuddy', 'SilentICDPUpgrade')})
+              merge(data_mount, 'mobile', 'com.apple.managedconfiguration.notbackedup',
+                    dict(LockdownActivationIndicatesCloudConfigurationAvailable=False))
+              merge(data_mount, 'mobile', 'com.apple.springboard', dict(
+                  BKNoWatchdogs=True, FBLaunchWatchdogExceptions={'com.apple.purplebuddy': 100.0},
+                  MCForceShowCloudConfigurationUI=False))
+              merge(data_mount, 'mobile', 'com.apple.migration', dict(
+                  LastSystemVersion='21H461', DMUserDataDisposition=dict(SyntheticDidUpgrade=False, buildVersion='21H461')))
+              for home in ('root', 'mobile'):
+                  for name in ('backboardd', '.GlobalPreferences'):
+                      merge(data_mount, home, name, dict(
+                          CAEnableDeepFramebuffer=False, CAEnableFramebufferCompression=False,
+                          CAEnableIOSurfaceCompression=False))
+          finally:
+              subprocess.run(['hdiutil', 'detach', data_dev], check=True)
+              subprocess.run(['hdiutil', 'detach', os_dev], check=True)
+
+          # Pack zero pages into DBRDISK1 format (same exact format as UniXNU drivers/DarwinBoot/Test/packed_ramdisk.py)
+          PAGE = 4096
+          logical = raw.stat().st_size
+          extents = []
+          raw_sha = hashlib.sha256()
+          with raw.open('rb') as s:
+              for base in range(0, logical, 1 << 20):
+                  chunk = s.read(min(1 << 20, logical - base))
+                  raw_sha.update(chunk)
+                  for at in range(0, len(chunk), PAGE):
+                      page = chunk[at:at + PAGE]
+                      if not any(page): continue
+                      off = base + at
+                      if extents and extents[-1][0] + len(extents[-1][1]) == off:
+                          extents[-1][1].extend(page)
+                      else:
+                          extents.append((off, bytearray(page)))
+          out_dbr = Path("scratch-data.img")
+          with out_dbr.open('wb') as o:
+              o.write(struct.pack('<8sIIQQ', b'DBRDISK1', 1, PAGE, logical, len(extents)))
+              for off, data in extents:
+                  o.write(struct.pack('<QQ', off, len(data)))
+              for _, data in extents:
+                  o.write(data)
+          dbr_sha = hashlib.sha256(out_dbr.read_bytes()).hexdigest()
+          info_json = {
+              'volume_uuid': vol_uuid,
+              'logical_bytes': logical,
+              'raw_sha256': raw_sha.hexdigest(),
+              'packed_bytes': out_dbr.stat().st_size,
+              'packed_sha256': dbr_sha,
+              'extents': len(extents),
+              'build': '21H461',
+          }
+          Path("seed-info.json").write_text(json.dumps(info_json, indent=2) + '\n')
+          print("PACKED DATA SEED READY:", json.dumps(info_json, indent=2), flush=True)
+          PYEOF
+          python3 make_seed.py
+
+      - name: Upload packed Data seed artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gaokun3-data-seed-21H461
+          path: |
+            work/scratch-data.img
+            work/seed-info.json
+          retention-days: 7
