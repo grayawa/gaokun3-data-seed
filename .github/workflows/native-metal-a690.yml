@@ -69,7 +69,7 @@ jobs:
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
           cargo +1.98.0 fetch --manifest-path .build/nm_a690_plugin/src/Cargo.toml
           std="$(rustc +1.98.0 --print sysroot)/lib/rustlib/src/rust/library"
-          cargo +1.98.0 fetch --manifest-path "$std/Cargo.toml"
+          RUSTC_BOOTSTRAP=1 cargo +1.98.0 fetch --manifest-path "$std/Cargo.toml"
 
       - name: Build pinned Mesa compiler archives
         run: |
@@ -97,6 +97,7 @@ jobs:
         run: |
           set -euo pipefail
           cd port
+          trap 'if test -f .build/nm_a690_plugin/bundle_build.log; then tail -80 .build/nm_a690_plugin/bundle_build.log; fi' ERR
           PYTHONPATH=tools python - <<'PY'
           import build_nm_a690_plugin as p
           import desktop_addon as addon
