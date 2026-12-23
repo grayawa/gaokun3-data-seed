@@ -1,0 +1,141 @@
+name: NativeMetal A690
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    runs-on: macos-26
+    timeout-minutes: 100
+    env:
+      GK3_OS: 26C62
+      PYTHONDONTWRITEBYTECODE: "1"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check Apple toolchain
+        run: |
+          set -euo pipefail
+          uname -m
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          test -s "$sdk/System/Library/PrivateFrameworks/IOGPU.framework/IOGPU.tbd" || {
+            echo "::error::Selected SDK lacks IOGPU.tbd required by UniXNU"
+            exit 1
+          }
+          for tool in bison ninja llvm pkgconf flex; do
+            brew list --versions "$tool" >/dev/null || brew install "$tool"
+          done
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+          echo "RUSTUP_HOME=$PWD/port/.build/rustup" >> "$GITHUB_ENV"
+
+      - name: Fetch pinned sources and stage A690
+        run: |
+          set -euo pipefail
+          rev=01d52c935db553bb433c8726e11fb5d4c69c64c4
+          git init -q port
+          cd port
+          git fetch --depth=1 https://github.com/gaokun3/macos.git "$rev"
+          git checkout -q --detach "$rev"
+          PYTHONPATH=tools python - <<'PY'
+          import subprocess as sp
+          import build_nm_a690_plugin as p
+          for name, rev in p.PINS.items():
+              path = p.REFS / name
+              url = "https://github.com/UniXNU/" + name.removesuffix("-latest") + ".git"
+              sp.run(["git", "init", "-q", path], check=True)
+              sp.run(["git", "-C", path, "fetch", "--depth=1", url, rev], check=True)
+              sp.run(["git", "-C", path, "checkout", "--detach", rev], check=True)
+          p.check_pins()
+          p.OUT_ROOT.mkdir(parents=True)
+          p.stage_full_a690_tree(p.OUT_ROOT)
+          PY
+
+      - name: Prepare offline Rust dependencies
+        run: |
+          set -euo pipefail
+          cd port
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          cargo +1.98.0 fetch --manifest-path .build/nm_a690_plugin/src/Cargo.toml
+          std="$(rustc +1.98.0 --print sysroot)/lib/rustlib/src/rust/library"
+          cargo +1.98.0 fetch --manifest-path "$std/Cargo.toml"
+
+      - name: Build pinned Mesa compiler archives
+        run: |
+          set -euo pipefail
+          cd port
+          python - <<'PY'
+          import runpy
+          from pathlib import Path
+          tree = Path(".local/refs/UniXNU-latest").resolve()
+          for name in ("Adreno740", "GopFramebuffer"):
+              dest = tree / "drivers" / name
+              if dest.is_dir():
+                  dest.rmdir()  # only an empty submodule placeholder
+              dest.symlink_to(tree.parent / (name + "-latest"))
+          api = runpy.run_path(str(tree / "scripts/build-native-metal-plugin.py"))
+          api["ensure_mesa_compiler_archives"](api["DEFAULT_MESA_ARM64E"],
+                                               api["DEFAULT_MESA_SRC"], target="macos27")
+          for name in ("build/mesa-tu-macos27", ".cache/mesa-work"):
+              dest = Path(".build") / name
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              dest.symlink_to(tree / name)
+          PY
+
+      - name: Host tests and signed bundle
+        run: |
+          set -euo pipefail
+          cd port
+          PYTHONPATH=tools python - <<'PY'
+          import build_nm_a690_plugin as p
+          import desktop_addon as addon
+          p.check_pins()
+          root = p.OUT_ROOT
+          src = root / "src"
+          p.test_private_memory(root, src)
+          p.run_tier_a_host_e2e(root, src)
+          p.build_signed_arm64e_bundle(root, src)
+          if not addon._nm_a690_receipt(root):
+              raise SystemExit("No verified A690 receipt")
+          PY
+          cd .build/nm_a690_plugin
+          codesign --verify --strict NativeAdrenoMetal.bundle
+          tar -czf "$GITHUB_WORKSPACE/A690.tar.gz" NativeAdrenoMetal.bundle bundle-receipt.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: A690-signed-candidate
+          path: A690.tar.gz
+          if-no-files-found: error
+          retention-days: 5
+
+      - name: Live arm64e load and command validation
+        run: |
+          cd port
+          PYTHONPATH=tools python - <<'PY'
+          import build_nm_a690_plugin as p
+          root = p.OUT_ROOT
+          p.run_tier_b_live_dlopen_probe(root, root / "src", root / "NativeAdrenoMetal.bundle")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: A690-build-log
+          path: |
+            port/.build/nm_a690_plugin/bundle_build.log
+            port/.local/refs/UniXNU-latest/build/mesa-tu-macos27/meson-logs/meson-log.txt
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 3
