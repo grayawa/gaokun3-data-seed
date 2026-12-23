@@ -49,6 +49,11 @@ jobs:
           cd port
           git fetch --depth=1 https://github.com/gaokun3/macos.git "$rev"
           git checkout -q --detach "$rev"
+          catalog=drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+          target=".local/refs/gaokun3-linux/$catalog"
+          curl -fsSL --retry 3 --create-dirs -o "$target" \
+            "https://raw.githubusercontent.com/gaokun3-dev/linux/63f4921e1189c5f6b5686feb732efdaf31d4b557/$catalog"
+          echo "1365dfe690b1830fcaa98eea933b8a4408df1312594ac3d12b4673445a4de2dd  $target" | shasum -a 256 -c -
           PYTHONPATH=tools python - <<'PY'
           import subprocess as sp
           import build_nm_a690_plugin as p
