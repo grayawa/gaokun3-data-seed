@@ -1,0 +1,72 @@
+name: Gaokun3 ath11k core
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  ath11k:
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch pinned inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew list --versions llvm >/dev/null || brew install llvm
+          fetch() {
+            git init -q "$1"
+            git -C "$1" fetch -q --depth=1 "https://github.com/$2.git" "$3"
+            git -C "$1" checkout -q --detach "$3"
+          }
+          fetch port gaokun3/macos 01d52c935db553bb433c8726e11fb5d4c69c64c4
+          cd port
+          fetch .local/refs/UniXNU-gts8wifi Jakjjeong/UniXNU-gts8wifi 61fc5800ab343ad02a863445f16d7fd04456113b
+          python -B tools/wifi/ath11k.py --fetch
+      - name: Build driver core and relocatable object
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd port
+          PYTHONPATH=tools python -B - <<'PY'
+          import hashlib, json, os, subprocess as sp
+          from pathlib import Path
+          from wifi import ath11k as a
+          work = (a.OUT / "compile").resolve()
+          work.mkdir()
+          gts, mod = work / "gts", work / "module"
+          a.export(a.GTS, a.GTS_REV, gts, "drivers/Ath11kWifi", "scripts/build-gts8-wifi.py")
+          a.export(a.MODULE, a.MODULE_REV, mod)
+          (mod / "deps").symlink_to(a.MODULE / "deps", target_is_directory=True)
+          sp.run(["python", "-B", "tools/fetch-sources.py", "--check"], cwd=mod, check=True)
+          sp.run(["bash", "tools/prepare.sh"], cwd=mod, check=True)
+          sp.run(["python", "-B", gts / "drivers/Ath11kWifi/setup.py", mod, "--prepare"], check=True)
+          a.recipe(gts, work)
+          objects = sorted((work / "driver").glob("*.o"))
+          a.require(len(objects) == 110, "wrong object count")
+          out = Path("../core").resolve()
+          out.mkdir()
+          archive = out / "libAth11kCore.a"
+          sp.run(["xcrun", "ar", "rcs", archive, *objects], env=dict(os.environ, ZERO_AR_DATE="1"), check=True)
+          obj = out / "GaokunAthCore.o"
+          sp.run(["xcrun", "ld", "-arch", "arm64e", "-r", "-platform_version", "ios", "27.0", "27.0",
+                  "-rename_section", "__TEXT", "__const", "__DATA", "__const",
+                  "-rename_section", "__TEXT", "__cstring", "__DATA", "__const",
+                  "-o", obj, *objects], check=True)
+          sp.run(["xcrun", "lipo", obj, "-verify_arch", "arm64e"], check=True)
+          identity = json.loads((mod / "out/source-identity.json").read_text())
+          report = dict(gts8wifi=a.GTS_REV, module=a.MODULE_REV, target=a.TARGET, objects=len(objects),
+                        source_lock=identity["source_lock_sha256"],
+                        sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+                        joined=hashlib.sha256(obj.read_bytes()).hexdigest())
+          (out / "inputs.json").write_text(json.dumps(report, indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ath11k-core
+          path: core/
+          if-no-files-found: error
+          retention-days: 3
