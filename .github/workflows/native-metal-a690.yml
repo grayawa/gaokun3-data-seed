@@ -88,6 +88,13 @@ jobs:
           api = runpy.run_path(str(tree / "scripts/build-native-metal-plugin.py"))
           api["ensure_mesa_compiler_archives"](api["DEFAULT_MESA_ARM64E"],
                                                api["DEFAULT_MESA_SRC"], target="macos27")
+          # Restore the original submodule placeholders before checking pins again.
+          for name in ("Adreno740", "GopFramebuffer"):
+              dest = tree / "drivers" / name
+              if not dest.is_symlink() or dest.resolve() != tree.parent / (name + "-latest"):
+                  raise RuntimeError(f"Unexpected driver path: {dest}")
+              dest.unlink()
+              dest.mkdir()
           for name in ("build/mesa-tu-macos27", ".cache/mesa-work"):
               dest = Path(".build") / name
               dest.parent.mkdir(parents=True, exist_ok=True)
