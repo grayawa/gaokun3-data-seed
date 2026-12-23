@@ -138,6 +138,23 @@ jobs:
               subprocess.run(git + ["fetch", "--depth=1", f"https://github.com/{repo}.git", pins[repo]], check=True)
               subprocess.run(git + ["checkout", "--detach", pins[repo]], check=True)
           rotate_gpu.build()
+          # Request the allocation alignment required by NativePair, keeping
+          # the original padded row pitch and all positive and negative tests.
+          test = Path("tests/nm_rotate_queue.mm")
+          code = test.read_text()
+          mark = "(__bridge NSString *)kIOSurfaceWidth: @(w),"
+          size = "(__bridge NSString *)kIOSurfaceAllocSize: @(((w*bpp+pad)*h+page-1)/page*page),"
+          if code.count(mark) != 1:
+              raise ValueError("unexpected surface fixture")
+          test.write_text(code.replace(mark, size + "\n        " + mark))
+          driver = Path("gpu/display/GaokunNativeRotate.cpp")
+          code = driver.read_text()
+          begin = code.index("bool NativePair::attach(const NativeAdrenoTransport")
+          end = code.index("bool NativePair::submit()", begin)
+          trace = code[begin:end].replace("return false;", 'return (fprintf(stderr,"attach rejected line %d\\n",__LINE__),false);')
+          trace = trace.replace("return fail();", 'return (fprintf(stderr,"attach cleanup line %d\\n",__LINE__),fail());')
+          driver.write_text(code[:begin] + "#ifdef GK_ROTATE_COMPARE\n" + trace +
+                            "#else\n" + code[begin:end] + "#endif\n" + code[end:])
           subprocess.run(["python", "tools/nm_air_a690.py", "--rotate", "--queue"], check=True)
           rotate565.build()
           rotate565_tiled.build()
