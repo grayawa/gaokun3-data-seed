@@ -1,6 +1,11 @@
 name: NativeMetal A690
 on:
   workflow_dispatch:
+    inputs:
+      shaders:
+        type: boolean
+        description: Build kernel display shaders instead of the plugin
+        default: false
 
 permissions:
   contents: read
@@ -69,6 +74,7 @@ jobs:
           PY
 
       - name: Prepare offline Rust dependencies
+        if: ${{ !inputs.shaders }}
         run: |
           set -euo pipefail
           cd port
@@ -93,6 +99,14 @@ jobs:
           api = runpy.run_path(str(tree / "scripts/build-native-metal-plugin.py"))
           api["ensure_mesa_compiler_archives"](api["DEFAULT_MESA_ARM64E"],
                                                api["DEFAULT_MESA_SRC"], target="macos27")
+          if "${{ inputs.shaders }}" == "true":
+              import subprocess
+              def xcrun(*args):
+                  return subprocess.check_output(["xcrun", *args], text=True).strip()
+              api["ensure_host_mesa_compiler_archives"](
+                  Path(".build/build/mesa-tu").resolve(), api["DEFAULT_MESA_SRC"],
+                  dict(clang=xcrun("--find", "clang"), clangxx=xcrun("--find", "clang++"),
+                       sdk=xcrun("--sdk", "macosx", "--show-sdk-path")))
           # Restore the original submodule placeholders before checking pins again.
           for name in ("Adreno740", "GopFramebuffer"):
               dest = tree / "drivers" / name
@@ -106,7 +120,49 @@ jobs:
               dest.symlink_to(tree / name)
           PY
 
+      - name: Compile and verify display shaders
+        if: inputs.shaders
+        run: |
+          set -euo pipefail
+          cd port
+          brew list --versions zstd >/dev/null || brew install zstd
+          PYTHONPATH=tools python - <<'PY'
+          import hashlib, json, subprocess, tarfile
+          from pathlib import Path
+          import nm_kernel, rotate_gpu, nm_air_a690, rotate565, rotate565_tiled, ubwc4_pack_a690
+          pins = json.loads(Path("sources.json").read_text())
+          for repo in ("UniXNU/AdrenoMetal", "UniXNU/GopFramebuffer", "xVanTuring/Adreno650"):
+              dest = Path(".build/src") / repo.split("/")[1]
+              subprocess.run(["git", "init", "-q", dest], check=True)
+              git = ["git", "-C", dest]
+              subprocess.run(git + ["fetch", "--depth=1", f"https://github.com/{repo}.git", pins[repo]], check=True)
+              subprocess.run(git + ["checkout", "--detach", pins[repo]], check=True)
+          rotate_gpu.build()
+          subprocess.run(["python", "tools/nm_air_a690.py", "--rotate", "--queue"], check=True)
+          rotate565.build()
+          rotate565_tiled.build()
+          ubwc4_pack_a690.build()
+          with tarfile.open("../A690-shaders.tar.gz", "w:gz") as archive:
+              for name, (folder, expected) in nm_kernel.ROTATE_INPUTS.items():
+                  path = Path(folder) / name
+                  actual = hashlib.sha256(path.read_bytes()).hexdigest()
+                  if actual != expected:
+                      raise ValueError(f"{name}: {actual} != {expected}")
+                  print("PASS", name, actual)
+                  if folder.startswith(".build/native/"):
+                      archive.add(path, arcname=str(path.relative_to(".build/native")))
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.shaders
+        with:
+          name: A690-shaders
+          path: A690-shaders.tar.gz
+          if-no-files-found: error
+          retention-days: 5
+
       - name: Host tests and signed bundle
+        if: ${{ !inputs.shaders }}
         run: |
           set -euo pipefail
           cd port
@@ -128,6 +184,7 @@ jobs:
           tar -czf "$GITHUB_WORKSPACE/A690.tar.gz" NativeAdrenoMetal.bundle bundle-receipt.json
 
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.shaders }}
         with:
           name: A690-signed-candidate
           path: A690.tar.gz
@@ -135,6 +192,7 @@ jobs:
           retention-days: 5
 
       - name: Live arm64e load and command validation
+        if: ${{ !inputs.shaders }}
         run: |
           cd port
           PYTHONPATH=tools python - <<'PY'
