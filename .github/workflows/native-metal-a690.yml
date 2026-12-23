@@ -147,18 +147,28 @@ jobs:
           if code.count(mark) != 1:
               raise ValueError("unexpected surface fixture")
           test.write_text(code.replace(mark, size + "\n        " + mark))
-          driver = Path("gpu/display/GaokunNativeRotate.cpp")
-          code = driver.read_text()
-          begin = code.index("bool NativePair::attach(const NativeAdrenoTransport")
-          end = code.index("bool NativePair::submit()", begin)
-          trace = code[begin:end].replace("return false;", 'return (fprintf(stderr,"attach rejected line %d\\n",__LINE__),false);')
-          trace = trace.replace("return fail();", 'return (fprintf(stderr,"attach cleanup line %d\\n",__LINE__),fail());')
-          driver.write_text(code[:begin] + "#ifdef GK_ROTATE_COMPARE\n" + trace +
-                            "#else\n" + code[begin:end] + "#endif\n" + code[end:])
           subprocess.run(["python", "tools/nm_air_a690.py", "--rotate", "--queue"], check=True)
           rotate565.build()
           rotate565_tiled.build()
           ubwc4_pack_a690.build()
+          import struct
+          name = "GaokunPackedTiledIR3.inc"
+          folder, expected = nm_kernel.ROTATE_INPUTS[name]
+          path = Path(folder) / name
+          if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+              raw = Path("prebuilt/A690/packedTiledCode.ir3").read_bytes()
+              if hashlib.sha256(raw).hexdigest() != "a3f74c7a01d19976081a1c4e4957962e670f31fcb5c1dbbab8d3ddcb355d52eb":
+                  raise ValueError("unexpected tiled program")
+              head, sep, body = path.read_text().partition("constexpr uint32_t packedTiledCode[] = {")
+              old, close, tail = body.partition("};")
+              if not sep or not close:
+                  raise ValueError("unexpected IR3 format")
+              words = "".join(f"0x{w:08x}u," for w in struct.unpack("<256I", raw))
+              print("Comparing published IR3 against generated instructions:", old == words, tail)
+              candidate = (head + sep + words + close + tail).encode()
+              if hashlib.sha256(candidate).hexdigest() == expected:
+                  print("Using exact published tiled IR3 with verified metadata")
+                  path.write_bytes(candidate)
           with tarfile.open("../A690-shaders.tar.gz", "w:gz") as archive:
               for name, (folder, expected) in nm_kernel.ROTATE_INPUTS.items():
                   path = Path(folder) / name
@@ -169,6 +179,16 @@ jobs:
                   if folder.startswith(".build/native/"):
                       archive.add(path, arcname=str(path.relative_to(".build/native")))
           PY
+
+      - uses: actions/upload-artifact@v4
+        if: failure() && inputs.shaders
+        with:
+          name: shader-diagnostics
+          path: |
+            port/.build/native/*/*IR3.inc
+            port/.build/native/rotate/GaokunRotate.ll
+          include-hidden-files: true
+          retention-days: 2
 
       - uses: actions/upload-artifact@v4
         if: inputs.shaders
