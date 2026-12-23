@@ -105,8 +105,8 @@ jobs:
                   return subprocess.check_output(["xcrun", *args], text=True).strip()
               api["ensure_host_mesa_compiler_archives"](
                   Path(".build/build/mesa-tu").resolve(), api["DEFAULT_MESA_SRC"],
-                  dict(clang=xcrun("--find", "clang"), clangxx=xcrun("--find", "clang++"),
-                       sdk=xcrun("--sdk", "macosx", "--show-sdk-path")))
+                  {"clang": xcrun("--find", "clang"), "clang++": xcrun("--find", "clang++"),
+                   "sdk": xcrun("--sdk", "macosx", "--show-sdk-path")})
           # Restore the original submodule placeholders before checking pins again.
           for name in ("Adreno740", "GopFramebuffer"):
               dest = tree / "drivers" / name
