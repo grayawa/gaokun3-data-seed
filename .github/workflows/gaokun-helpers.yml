@@ -1,0 +1,68 @@
+name: Verify Gaokun3 macOS helpers
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify signed release programs and prepare kernel headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q port
+          cd port
+          rev=01d52c935db553bb433c8726e11fb5d4c69c64c4
+          git fetch --depth=1 https://github.com/gaokun3/macos.git "$rev"
+          git checkout -q --detach "$rev"
+          (cd prebuilt && shasum -a 256 -c SHA256SUMS)
+          PYTHONPATH=tools GK3_OS=26C62 python -B - <<'PY'
+          import hashlib, json, shutil
+          from pathlib import Path
+          import osk
+          from wifi import services as wifi
+
+          work = Path("verified")
+          work.mkdir()
+          for name in (osk.EXE, wifi.ABSENT, wifi.SUPPLICANT):
+              shutil.copy2(Path("prebuilt/macOS") / name, work / name)
+          shutil.copy2(osk.SOURCE / osk.PLIST, work / osk.PLIST)
+          wifi.check_installed_services(work)
+          signed = {osk.EXE: osk.validate(work)}
+          for name in (wifi.SUPPLICANT, wifi.ABSENT):
+              signed[name] = wifi.signed(work / name)
+          for name, data in wifi.payloads().items():
+              (work / name).write_bytes(data)
+          out = Path("../headers")
+          out.mkdir()
+          (out / "verified.json").write_text(json.dumps(signed, indent=2))
+          for header, names, prefix in (
+              ("GaokunOskPayload.h", (osk.EXE, osk.PLIST), "osk"),
+              ("GaokunWifiServices.h", wifi.FILES[:-1], "wifiPayload"),
+          ):
+              with (out / header).open("w") as f:
+                  for i, name in enumerate(names):
+                      data = (work / name).read_bytes()
+                      section = "__DATA,__const"
+                      if name == wifi.SUPPLICANT:
+                          digest = ",".join(map(str, hashlib.sha256(data).digest()))
+                          print("static const uint8_t wifiDigest[32]={" + digest + "};", file=f)
+                          print(f"static constexpr size_t wifiBytes={len(data)};", file=f)
+                          data = wifi.compress(data)
+                          section = "__DATA,__data"
+                      attr = f' __attribute__((section("{section}")))' if prefix == "wifiPayload" else ""
+                      print(f"static const uint8_t {prefix}{i}[]{attr}={{", file=f)
+                      for offset in range(0, len(data), 32):
+                          print(",".join(map(str, data[offset:offset+32])) + ",", file=f)
+                      print("};", file=f)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-headers
+          path: headers/
+          if-no-files-found: error
+          retention-days: 3
