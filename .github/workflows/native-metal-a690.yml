@@ -99,6 +99,20 @@ jobs:
             port/.build/upstream
             port/.build/.cache
             port/.build/build
+      - name: Rotation shaders
+        id: rotate
+        run: |
+          cd port
+          echo "Align IOSurface test allocation to the host page size"
+          python3 - <<'PY'
+          from pathlib import Path
+          test = Path("tests/nm_rotate_queue.mm")
+          src = test.read_text()
+          mark = "(__bridge NSString *)kIOSurfaceWidth: @(w),"
+          assert src.count(mark) == 1
+          test.write_text(src.replace(mark, "(__bridge NSString *)kIOSurfaceAllocSize: @(((w*bpp+pad)*h+page-1)/page*page),\n        " + mark))
+          PY
+          make local-nm-rotate
       - name: Reuse signed M71 NativeMetal bundle
         env:
           GH_TOKEN: ${{ github.token }}
