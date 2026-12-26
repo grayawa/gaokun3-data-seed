@@ -215,7 +215,7 @@ jobs:
           p.build_signed_arm64e_bundle(root, src)
           receipt = json.loads((root / "bundle-receipt.json").read_text())
           exe = root / "NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
-          facts = subprocess.check_output(["codesign", "-dvv", exe], stderr=subprocess.STDOUT, text=True)
+          facts = subprocess.check_output(["codesign", "-d", "--verbose=4", exe], stderr=subprocess.STDOUT, text=True)
           if not (receipt["target"] == "macos27" and receipt["backend"] == "native_adreno690"
                   and receipt["chip_id"] == "0x06090000" and receipt["pm4"] == "pm4-a690-sysmem"
                   and receipt["m2v_runtime"] is False and receipt["turnip_runtime"] is False
