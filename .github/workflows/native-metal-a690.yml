@@ -206,14 +206,21 @@ jobs:
           trap 'if test -f .build/nm_a690_plugin/bundle_build.log; then tail -80 .build/nm_a690_plugin/bundle_build.log; fi' ERR
           PYTHONPATH=tools/_lib python - <<'PY'
           import build_nm_a690_plugin as p
-          import desktop_addon as addon
+          import hashlib, json, subprocess
           p.check_pins()
           root = p.OUT_ROOT
           src = root / "src"
           p.test_private_memory(root, src)
           p.run_tier_a_host_e2e(root, src)
           p.build_signed_arm64e_bundle(root, src)
-          if not addon._nm_a690_receipt(root):
+          receipt = json.loads((root / "bundle-receipt.json").read_text())
+          exe = root / "NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
+          facts = subprocess.check_output(["codesign", "-dvv", exe], stderr=subprocess.STDOUT, text=True)
+          if not (receipt["target"] == "macos27" and receipt["backend"] == "native_adreno690"
+                  and receipt["chip_id"] == "0x06090000" and receipt["pm4"] == "pm4-a690-sysmem"
+                  and receipt["m2v_runtime"] is False and receipt["turnip_runtime"] is False
+                  and receipt["signed_executable_sha256"] == hashlib.sha256(exe.read_bytes()).hexdigest()
+                  and len(receipt["cdhash"]) == 40 and "CDHash=" + receipt["cdhash"] in facts.splitlines()):
               raise SystemExit("No verified A690 receipt")
           PY
           git -C .build/.cache/mesa-work apply --reverse --check "$PWD/patches/mesa-ir3-spill-oom.patch"
