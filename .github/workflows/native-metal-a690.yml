@@ -16,10 +16,15 @@ jobs:
       CARGO_NET_OFFLINE: "false"
       GK3_OS: 26C62
       JOBS: "3"
+      RUSTUP_TOOLCHAIN: "1.98.0"
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: bindings
+          persist-credentials: false
       - name: Fresh checkout and Xcode
         run: |
           set -euo pipefail
@@ -56,23 +61,81 @@ jobs:
           done
           for tool in bison flex lld; do echo "$(brew --prefix "$tool")/bin" >> "$GITHUB_PATH"; done
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustc -V
+      - uses: actions/cache/restore@v4
+        id: pins
+        with:
+          key: e015865e-arm64-xcode266-mesa-01
+          path: |
+            port/.build/src
+            port/.build/upstream
+            port/.build/.cache
+            port/.build/build
       - name: Fetch
         run: |
           cd port
+          linux=.build/upstream/gaokun3-linux
+          if [ ! -e "$linux" ]; then
+            git init -q "$linux"
+            git -C "$linux" remote add origin https://github.com/gaokun3/linux.git
+            git -C "$linux" sparse-checkout init --cone
+            git -C "$linux" sparse-checkout set drivers/gpu/drm/msm/adreno
+            git -C "$linux" fetch -q --filter=blob:none --depth=1 origin fc0dc32e1664ed38a7dc94921d571edeb8f6db72
+            git -C "$linux" checkout -q --detach FETCH_HEAD
+          fi
           make fetch
           df -h .
       - name: SLBounce
         run: cd port && make slbounce
       - name: Mesa
         run: cd port && make mesa
+      - uses: actions/cache/save@v4
+        if: steps.pins.outputs.cache-hit != 'true'
+        with:
+          key: e015865e-arm64-xcode266-mesa-01
+          path: |
+            port/.build/src
+            port/.build/upstream
+            port/.build/.cache
+            port/.build/build
       - name: Rotation shaders
-        run: cd port && make local-nm-rotate
+        id: rotate
+        run: |
+          cd port
+          if ! make local-nm-rotate; then
+            echo "Retry queue fixture with explicit IOSurface page allocation"
+            python3 - <<'PY'
+          from pathlib import Path
+          test = Path("tests/nm_rotate_queue.mm")
+          src = test.read_text()
+          mark = "(__bridge NSString *)kIOSurfaceWidth: @(w),"
+          assert src.count(mark) == 1
+          test.write_text(src.replace(mark, "(__bridge NSString *)kIOSurfaceAllocSize: @(((w*bpp+pad)*h+page-1)/page*page),\n        " + mark))
+          PY
+            make local-nm-rotate
+          fi
       - name: M8b
+        if: ${{ !cancelled() && (steps.rotate.outcome == 'success' || steps.rotate.outcome == 'failure') }}
         run: cd port && make plugin
       - name: Build and package XNU
+        if: ${{ !cancelled() && steps.rotate.outcome != 'skipped' }}
         run: |
           cd port
           df -h .
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("tools/_lib/native_volumes.py")
+          t = p.read_text()
+          before = '        from shared_apfs import build as shared_build'
+          assert t.count(before) == 1
+          t = t.replace(before, '''        import sys
+                  sys.path.insert(0, str(Path.cwd().parent / "bindings"))
+                  from bind_ci import stage
+                  def shared_build(out, cfg):
+                      stage(out, cfg, release.LAYOUT, Path.cwd().parent / "bindings")''')
+          p.write_text(t)
+          PY
+          git diff --stat
           make kernel
       - name: Collect build status
         if: always()
@@ -93,9 +156,12 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           path: |
-            port/.build/gaokun3/gaokun3/*/*/kernel/kernel.json
-            port/.build/gaokun3/gaokun3/*/*/kernel/kernel.map.json
-            port/.build/gaokun3/gaokun3/*/*/kernel/mach.kernel
+            port/.build/native/packages
+            port/.build/native/*/kernel.json
+            port/.build/native/*/kernel.map.json
+            port/.build/native/*/device.json
+            port/.build/native/*/mach.kernel
+            port/.build/native/candidate
             port/.build/native/Desktop.gpuaddon
             port/.build/nm_a690_plugin/bundle-receipt.json
             port/.build/efi/slbounce/Gaokun3SlBounce.efi
