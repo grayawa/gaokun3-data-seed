@@ -2,6 +2,7 @@ name: Clean Gaokun3 upstream build
 on: workflow_dispatch
 permissions:
   contents: read
+  actions: read
 jobs:
   upstream:
     runs-on: macos-26
@@ -98,23 +99,15 @@ jobs:
             port/.build/upstream
             port/.build/.cache
             port/.build/build
-      - name: Rotation shaders
-        id: rotate
+      - name: Reuse signed M71 NativeMetal bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          gh api repos/grayawa/gaokun3-data-seed/actions/artifacts/17928854806/zip > "$RUNNER_TEMP/m71.zip"
           cd port
-          echo "Align IOSurface test allocation to the host page size"
-          python3 - <<'PY'
-          from pathlib import Path
-          test = Path("tests/nm_rotate_queue.mm")
-          src = test.read_text()
-          mark = "(__bridge NSString *)kIOSurfaceWidth: @(w),"
-          assert src.count(mark) == 1
-          test.write_text(src.replace(mark, "(__bridge NSString *)kIOSurfaceAllocSize: @(((w*bpp+pad)*h+page-1)/page*page),\n        " + mark))
-          PY
-          make local-nm-rotate
-      - name: M8b
-        if: success()
-        run: cd port && make plugin
+          python3 ../bindings/pin_m71.py "$RUNNER_TEMP/m71.zip"
+          codesign --verify --strict .build/nm_a690_plugin/NativeAdrenoMetal.bundle
       - name: Build and package XNU
         if: success()
         run: |
@@ -150,6 +143,7 @@ jobs:
           git diff --stat
           git diff -- board/gaokun3/display/GaokunDpuUbwcRot.h
           make kernel
+          echo "dd0933e920712cd37b539f02497aebf00e212a11f75488bab7229962740e9e92  .build/native/Desktop.gpuaddon" | shasum -a 256 -c -
         id: package
       - name: Validate optional Wi-Fi and OSK selection
         run: |
