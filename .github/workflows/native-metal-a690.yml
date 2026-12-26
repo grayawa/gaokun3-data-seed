@@ -102,9 +102,8 @@ jobs:
         id: rotate
         run: |
           cd port
-          if ! make local-nm-rotate; then
-            echo "Retry queue fixture with explicit IOSurface page allocation"
-            python3 - <<'PY'
+          echo "Align IOSurface test allocation to the host page size"
+          python3 - <<'PY'
           from pathlib import Path
           test = Path("tests/nm_rotate_queue.mm")
           src = test.read_text()
@@ -112,10 +111,9 @@ jobs:
           assert src.count(mark) == 1
           test.write_text(src.replace(mark, "(__bridge NSString *)kIOSurfaceAllocSize: @(((w*bpp+pad)*h+page-1)/page*page),\n        " + mark))
           PY
-            make local-nm-rotate
-          fi
+          make local-nm-rotate
       - name: M8b
-        if: ${{ !cancelled() && (steps.rotate.outcome == 'success' || steps.rotate.outcome == 'failure') }}
+        if: success()
         run: cd port && make plugin
       - name: Build and package XNU
         if: success()
@@ -143,10 +141,21 @@ jobs:
           t = t.replace(old, """(Compact ? (trialQseedRev && (owned ? blend[0]==0 : (op ^ wantQseed)==0x80000000U))
                                           : ((op ^ wantQseed) == 0x80000000U || (owned && blend[0]==0)))""")
           p.write_text(t)
+          p = Path("tools/_lib/device_package.py")
+          t = p.read_text()
+          assert t.count("            307\n            - int(BUFFER_OVERRIDE in nm)") == 1
+          assert t.count("from cover_abi import BUFFER_OVERRIDE, DMA_OVERRIDE, MMIO32") == 1
+          t = t.replace("from cover_abi import BUFFER_OVERRIDE, DMA_OVERRIDE, MMIO32",
+                        "from cover_abi import BUFFER_OVERRIDE, DMA_OVERRIDE, MMIO32, PIPE_IMPORTS")
+          t = t.replace("            307\n", "            303 + len(PIPE_IMPORTS)  # 307 originally included four direct USB methods\n")
+          t = t.replace("from cover_abi import PIPE_IMPORTS, verify_final", "from cover_abi import verify_final")
+          p.write_text(t)
           PY
           git diff --stat
           git diff -- board/gaokun3/display/GaokunDpuUbwcRot.h
           make kernel
+          grep -c '^.set ' .build/native/*/StorageAddresses.S
+          find .build/gaokun3/gaokun3 -name OriginalUsbXhciABI.h -exec shasum -a 256 {} \;
       - name: Collect build status
         if: always()
         run: |
@@ -158,6 +167,17 @@ jobs:
           for log in .build/gaokun3/gaokun3/*/*/logs/*.log; do
             if test -f "$log"; then echo "$log"; tail -18 "$log" | cut -c1-280; fi
           done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: package-diagnostics
+          retention-days: 1
+          include-hidden-files: true
+          if-no-files-found: ignore
+          path: |
+            port/.build/native/*/kernel.json
+            port/.build/native/*/device.json
+            port/.build/native/*/StorageAddresses.S
       - uses: actions/upload-artifact@v4
         if: success()
         with:
@@ -171,7 +191,7 @@ jobs:
             port/.build/native/*/kernel.map.json
             port/.build/native/*/device.json
             port/.build/native/*/StorageAddresses.S
-            port/.build/native/*/OriginalUsbXhciABI.h
+            port/.build/gaokun3/gaokun3/*/*/tree/build/gaokun3/OriginalUsbXhciABI.h
             port/.build/native/*/mach.kernel
             port/.build/native/candidate
             port/.build/native/Desktop.gpuaddon
