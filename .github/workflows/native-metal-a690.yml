@@ -149,10 +149,12 @@ jobs:
                                           : ((op ^ wantQseed) == 0x80000000U || (owned && blend[0]==0)))""")
           p.write_text(t)
           PY
-          git apply --check ../bindings/bt3.patch
-          git apply ../bindings/bt3.patch
+          git apply --check ../bindings/bt4.patch
+          git apply ../bindings/bt4.patch
           clang++ -std=c++17 -Wall -Wextra -Werror -I board/gaokun3/native ../bindings/bt3_test.cpp -o "$RUNNER_TEMP/test_bt3"
           "$RUNNER_TEMP/test_bt3"
+          clang++ -std=c++17 -Wall -Wextra -Werror tests/gaokun_bt_uart_fifo.cpp -o "$RUNNER_TEMP/test_bt4"
+          "$RUNNER_TEMP/test_bt4"
           python3 ../bindings/pin_services.py
           git diff --stat
           git diff -- board/gaokun3/display/GaokunDpuUbwcRot.h

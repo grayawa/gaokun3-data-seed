@@ -1,0 +1,656 @@
+diff --git a/board/gaokun3/native/GaokunBtLoop.h b/board/gaokun3/native/GaokunBtLoop.h
+new file mode 100644
+index 0000000..285b06d
+--- /dev/null
++++ b/board/gaokun3/native/GaokunBtLoop.h
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include "GaokunGeniUart.h"
++
++namespace gaokun::bt {
++struct LoopResult {
++    const char *stage="not-run";
++    bool idle=true, restored=false;
++    uint32_t status=0, tx=0, rx=0;
++};
++
++// Only for the disconnected QUP0 SE2 on the M71 board. Caller owns the
++// branch vote and must keep it if the engines could not be stopped.
++template<class Bus>
++LoopResult loopFifo(Bus &bus) {
++    using namespace geni_uart;
++    LoopResult res{};
++    constexpr uint32_t regs[]={
++        kSeIrqEn,kMIrqEn,kSIrqEn,kCgcCtrl,kOutputCtrl,kLoopback,
++        kByteGran,kTxTransCfg,kTxWordLen,kTxStopBitLen,kTxParityCfg,
++        kTxPack0,kTxPack1,kRxTransCfg,kRxWordLen,kRxParityCfg,
++        kRxPack0,kRxPack1,kRxStaleCnt,kTxWatermark,kRxWatermark,
++        kRxRfrWatermark,kClkSel,kSerMClkCfg,kSerSClkCfg,kManualRfr,kTxTransLen,
++    };
++    constexpr unsigned count=sizeof(regs)/sizeof(regs[0]);
++    uint32_t saved[count]{};
++    for(unsigned i=0;i<count;++i) {
++        saved[i]=bus.read(regs[i]);
++        if(saved[i]==0xffffffffu) {res.stage="unreadable";return res;}
++    }
++    if(bus.read(kLoopback)!=0 || bus.read(kMIrqStatus) || bus.read(kSIrqStatus) ||
++       bus.read(kStatus) || bus.read(kSeGsiEventEn) || bus.read(kDmaModeEn) ||
++       (bus.read(kSeDmaDebug0)&kDmaBusy) || bus.read(kTxFifoStatus) || bus.read(kRxFifoStatus)) {
++        res.stage="busy";
++        return res;
++    }
++    constexpr uint8_t pattern[]={0x55,0xaa,0x00,0xff,0x81,0x42,0x24,0x18,0x7e};
++    uint8_t got[sizeof pattern]{};
++    GeniUart2Transport<Bus> port(bus,5000);
++    // Both directions use the same clock. 19.2 MHz / 16 / 10 = 120000.
++    // Never use this nonstandard rate with the external controller.
++    const char *why=port.initFifo(120000u,true);
++    if(why)res.stage=why;
++    else if(bus.read(kLoopback)!=3u || bus.read(kTxTransCfg)!=2u ||
++            bus.read(kSerMClkCfg)!=0xa1u || bus.read(kSerSClkCfg)!=0xa1u ||
++            bus.read(kTxPack0)!=kPack4x8Cfg0 || bus.read(kTxPack1)!=kPack4x8Cfg1 ||
++            bus.read(kRxPack0)!=kPack4x8Cfg0 || bus.read(kRxPack1)!=kPack4x8Cfg1)res.stage="verify";
++    else if(!port.writeBytes(pattern,sizeof pattern))res.stage="tx";
++    else if(!port.readBytes(got,sizeof got))res.stage="rx";
++    else {
++        res.stage="pass";
++        for(unsigned i=0;i<sizeof pattern;++i)
++            if(pattern[i]!=got[i])res.stage="mismatch";
++    }
++    res.idle=port.stopFifo();
++    res.status=bus.read(kStatus);
++    res.tx=bus.read(kTxFifoStatus);
++    res.rx=bus.read(kRxFifoStatus);
++    if(res.status || (bus.read(kSeDmaDebug0)&kDmaBusy))res.idle=false;
++    if(!res.idle)return res;
++    // Restore the interrupt enables last. No IRQ was pending at entry.
++    bus.write(kSIrqClear,bus.read(kSIrqStatus));
++    bus.write(kMIrqClear,bus.read(kMIrqStatus));
++    for(unsigned i=count;i--;) {
++        if(bus.read(regs[i])!=saved[i])bus.write(regs[i],saved[i]);
++    }
++    for(unsigned i=0;i<count;++i)
++        if(bus.read(regs[i])!=saved[i])return res;
++    res.restored=true;
++    return res;
++}
++} // namespace gaokun::bt
++
+diff --git a/board/gaokun3/native/GaokunGeniUart.h b/board/gaokun3/native/GaokunGeniUart.h
+index d89ae80..1ef7d59 100644
+--- a/board/gaokun3/native/GaokunGeniUart.h
++++ b/board/gaokun3/native/GaokunGeniUart.h
+@@ -98,8 +98,13 @@ constexpr uint32_t kRfrDisable     = 0x80000002u; // Deassert RFR (pause peer TX
+ constexpr uint32_t kRfrAuto        = 0x00000000u; // Hardware auto-RFR flow control
+ 
+ // 4-byte little-endian FIFO packing (8 bits per byte, 4 bytes per 32-bit word).
+-constexpr uint32_t kPack4x8Cfg0    = 0x0000f80fu; // vec0: start=0 len=7; vec1: start=8 len=7
+-constexpr uint32_t kPack4x8Cfg1    = 0x000f81f0u; // vec2: start=16 len=7; vec3: start=24 len=7 stop=1
++// Each 10-bit vector encodes start[9:5], direction[4], length-1[3:1], stop[0].
++// The low byte goes first and only the fourth vector ends the word.
++constexpr uint32_t packByte(unsigned byte) {
++    return ((byte * 8u) << 5) | (7u << 1) | (byte == 3u ? 1u : 0u);
++}
++constexpr uint32_t kPack4x8Cfg0    = packByte(0) | (packByte(1) << 10);
++constexpr uint32_t kPack4x8Cfg1    = packByte(2) | (packByte(3) << 10);
+ constexpr uint32_t kClkEnableBit   = 1u << 0;
+ constexpr uint32_t kClkDivShift    = 4u;
+ constexpr uint32_t kClkDivMask     = 0xfffu;
+@@ -130,8 +135,9 @@ public:
+ 
+     // Inspect and initialize GENI UART2 strictly in FIFO/PIO mode (no DMA).
+     // Returns nullptr on success or a static diagnostic reason string.
+-    const char *initFifo(uint32_t initialBaud = 115200u) {
++    const char *initFifo(uint32_t initialBaud = 115200u, bool loopback = false) {
+         using namespace geni_uart;
++        if (rxStarted_) return "rx-owned";
+         info_ = {};
+         ready_ = false;
+         rxBufLen_ = 0u;
+@@ -144,17 +150,19 @@ public:
+         const uint32_t gsi = bus_.read(kSeGsiEventEn);
+         const uint32_t dmaDbg = bus_.read(kSeDmaDebug0);
+         if (info_.fwRev == 0xffffffffu || info_.ifDisable == 0xffffffffu ||
+-            status == 0xffffffffu || gsi == 0xffffffffu || dmaDbg == 0xffffffffu) {
++            info_.dmaModeEn == 0xffffffffu || status == 0xffffffffu || gsi == 0xffffffffu || dmaDbg == 0xffffffffu) {
+             return "unclocked";
+         }
+         info_.protocol = (info_.fwRev >> 8) & 0xffu;
+         if (info_.protocol != kProtoUart) return "not-uart";
++        if ((info_.dmaModeEn & 1u) || gsi) return "other-transport";
+         if (info_.ifDisable & kFifoIfDisable) return "fifo-disabled";
+         if (dmaDbg & kDmaBusy) return "dma-active";
+         if (status & (kStatusMActive | kStatusSActive)) return "se-busy";
+ 
+         const uint32_t p0 = bus_.read(kSeHwParam0);
+         const uint32_t p1 = bus_.read(kSeHwParam1);
++        if (p0 == 0xffffffffu || p1 == 0xffffffffu) return "unclocked";
+         info_.txFifoDepth = (p0 >> 16) & 0x3fu;
+         info_.fifoWidthBits = (p0 >> 24) & 0x3fu;
+         info_.rxFifoDepth = (p1 >> 16) & 0x3fu;
+@@ -162,12 +170,13 @@ public:
+             return "bad-fifo";
+         }
+ 
+-        // Disable interrupts, GSI, and SE DMA while engine is verified idle.
++        if ((bus_.read(kTxFifoStatus) & kTxFifoWcMask) ||
++            (bus_.read(kRxFifoStatus) & kRxFifoWcMask)) return "fifo-not-empty";
++        // Do not take over DMA or GSI from a previous owner.
+         bus_.write(kSeIrqEn, 0u);
+-        if (gsi) bus_.write(kSeGsiEventEn, 0u);
+-        if (info_.dmaModeEn & 1u) bus_.write(kDmaModeEn, info_.dmaModeEn & ~1u);
+         if (bus_.read(kSeGsiEventEn) || (bus_.read(kDmaModeEn) & 1u) ||
+-            (bus_.read(kSeDmaDebug0) & kDmaBusy)) {
++            (bus_.read(kSeDmaDebug0) & kDmaBusy) ||
++            (bus_.read(kStatus) & (kStatusMActive | kStatusSActive))) {
+             return "fifo-not-idle";
+         }
+ 
+@@ -180,9 +189,9 @@ public:
+         bus_.write(kSIrqClear, 0xffffffffu);
+ 
+         // Configure 8N1 UART with hardware CTS/RTS flow control and 4B FIFO packing.
+-        bus_.write(kLoopback, 0u);
++        bus_.write(kLoopback, loopback ? 3u : 0u);
+         bus_.write(kByteGran, 0u);
+-        bus_.write(kTxTransCfg, 0x00000000u); // CTS enabled (CTS_MASK=0)
++        bus_.write(kTxTransCfg, loopback ? 2u : 0u); // Only ignore CTS in loopback.
+         bus_.write(kTxWordLen, 8u);
+         bus_.write(kTxStopBitLen, 0u);        // 1 stop bit
+         bus_.write(kTxParityCfg, 0u);
+@@ -204,8 +213,44 @@ public:
+         // Start continuous secondary RX command and enable hardware RFR.
+         bus_.write(kManualRfr, kRfrAuto);
+         bus_.write(kSCmd0, kCmdStartRx);
+-        ready_ = true;
+-        return nullptr;
++        rxStarted_ = true;
++        for (unsigned i = 0; i < pollLimit_; ++i) {
++            const uint32_t statusNow = bus_.read(kStatus);
++            if (statusNow == 0xffffffffu) return "rx-unreadable";
++            if (statusNow & kStatusSActive) {
++                ready_ = true;
++                return nullptr;
++            }
++            bus_.delayUs(1);
++        }
++        return "rx-start-timeout";
++    }
++
++    // Always call before releasing the SE2 clock, including init failures.
++    // Do not cancel an engine we never started. False means keep its clock on.
++    bool stopFifo() {
++        using namespace geni_uart;
++        ready_ = false;
++        if (!rxStarted_) return true;
++        const uint32_t status = bus_.read(kStatus);
++        if (status == 0xffffffffu || (status & kStatusMActive)) return false;
++        bus_.write(kManualRfr, kRfrDisable);
++        for (unsigned phase = 0; phase < 2; ++phase) {
++            const uint32_t state = bus_.read(kStatus);
++            if (state == 0xffffffffu || (state & kStatusMActive)) return false;
++            if (!(state & kStatusSActive)) break;
++            bus_.write(kSCmdCtrl, phase ? kCmdAbort : kCmdCancel);
++            for (unsigned i = 0; i < 500; ++i) {
++                const uint32_t active = bus_.read(kStatus);
++                if (active == 0xffffffffu) return false;
++                if (!(active & kStatusSActive)) break;
++                bus_.delayUs(1);
++            }
++        }
++        if (bus_.read(kStatus) & (kStatusMActive | kStatusSActive)) return false;
++        bus_.write(kSIrqClear,kSIrqCancelDone | kSIrqAbortDone);
++        rxStarted_ = false;
++        return true;
+     }
+ 
+     bool setBaud(uint32_t targetBaud) {
+@@ -270,6 +315,9 @@ public:
+             while (rxBufPos_ < rxBufLen_ && got < len) {
+                 out[got++] = rxBuf_[rxBufPos_++];
+             }
++            // Reuse the staging buffer as soon as its last byte is consumed.
++            // Returning before resetting these indices loses tails on split reads.
++            if (rxBufPos_ == rxBufLen_) rxBufPos_ = rxBufLen_ = 0u;
+             if (got == len) return true;
+ 
+             const uint32_t sirq = bus_.read(kSIrqStatus);
+@@ -281,6 +329,7 @@ public:
+             const uint32_t wc = rxStat & kRxFifoWcMask;
+             const bool hasLast = (rxStat & kRxFifoLast) != 0u;
+             const uint32_t lastValid = (rxStat >> 28) & 0x7u;
++            if (wc > info_.rxFifoDepth || (hasLast && lastValid > 4u)) return false;
+             if (wc == 0u) {
+                 bus_.delayUs(1u);
+                 continue;
+@@ -301,10 +350,6 @@ public:
+                 }
+                 if (got == len) break;
+             }
+-            if (rxBufPos_ == rxBufLen_) {
+-                rxBufPos_ = 0u;
+-                rxBufLen_ = 0u;
+-            }
+         }
+         return got == len;
+     }
+@@ -323,6 +368,10 @@ private:
+         if (denom == 0u || rootHz < denom) return false;
+         uint32_t div = static_cast<uint32_t>((uint64_t(rootHz) + denom / 2u) / denom);
+         if (div == 0u || div > kClkDivMask) return false;
++        // Refuse a root clock that cannot generate the requested baud within 2%.
++        const uint64_t expected = denom * div;
++        const uint64_t error = rootHz > expected ? rootHz - expected : expected - rootHz;
++        if (error * 50u > expected) return false;
+         const uint32_t cfg = ((div & kClkDivMask) << kClkDivShift) | kClkEnableBit;
+         bus_.write(kClkSel, 0u);
+         bus_.write(kSerMClkCfg, cfg);
+@@ -355,6 +404,7 @@ private:
+     uint32_t baud_ = 0u;
+     uint32_t clkDiv_ = 0u;
+     bool ready_ = false;
++    bool rxStarted_ = false;
+     uint8_t rxBuf_[16]{};
+     size_t rxBufPos_ = 0u;
+     size_t rxBufLen_ = 0u;
+diff --git a/board/gaokun3/native/GaokunPeriphBridge.h b/board/gaokun3/native/GaokunPeriphBridge.h
+index 0346947..ff4a222 100644
+--- a/board/gaokun3/native/GaokunPeriphBridge.h
++++ b/board/gaokun3/native/GaokunPeriphBridge.h
+@@ -197,6 +197,10 @@ struct BtVoteSurvey {
+   uint32_t dmaModeEn = 0;
+   uint32_t hwParam0 = 0;
+   uint32_t hwParam1 = 0;
++  // Optional detail is collected with the very same clock vote held.
++  uint32_t dmaDebug = 0, gsi = 0, txStatus = 0, rxStatus = 0;
++  uint32_t mclk = 0, sclk = 0, m = 0, n = 0, d = 0, dfs = 0;
++  bool sampled = false;
+   uint32_t rcgCmd = 0;
+   uint32_t rcgCfg = 0;
+   bool voteConfirmed = false;
+@@ -263,7 +267,9 @@ static inline BtSurveyResult surveyBtUart2WithClockVote(ReadGccFn readGcc,
+                                                         ReadUartFn readUart,
+                                                         const BridgePolicy &pol,
+                                                         BtVoteSurvey &vs,
+-                                                        unsigned pollLimit = 200u) {
++                                                        unsigned pollLimit = 200u, bool detail = false,
++                                                        bool (*run)(const BtSurveyResult &, const BtVoteSurvey &, void *) = nullptr,
++                                                        void *context = nullptr) {
+   BtSurveyResult r{};
+   r.physBase = kBtUart2Base;
+   r.resetTouched = false;
+@@ -272,6 +278,22 @@ static inline BtSurveyResult surveyBtUart2WithClockVote(ReadGccFn readGcc,
+     return r;
+   }
+ 
++  const auto inspect = [&]() {
++    if (!detail || !r.valid) return;
++    vs.dmaDebug = readUart(kBtUart2Base, 0xe40u);
++    vs.gsi = readUart(kBtUart2Base, 0xe18u);
++    // Only status, never dequeue data from the receive FIFO.
++    vs.txStatus = readUart(kBtUart2Base, 0x800u);
++    vs.rxStatus = readUart(kBtUart2Base, 0x804u);
++    vs.mclk = readUart(kBtUart2Base, 0x048u);
++    vs.sclk = readUart(kBtUart2Base, 0x04cu);
++    vs.m = readGcc(kGccBase, kUart2RcgCmdOff + 8u);
++    vs.n = readGcc(kGccBase, kUart2RcgCmdOff + 12u);
++    vs.d = readGcc(kGccBase, kUart2RcgCmdOff + 16u);
++    vs.dfs = readGcc(kGccBase, kUart2RcgCmdOff + 20u);
++    vs.sampled = true;
++  };
++
+   vs.haltBefore = uart2ClockHaltedVoted(readGcc, 0u, &vs.hwcgMask);
+   vs.haltAfter = vs.haltBefore;
+ 
+@@ -284,6 +306,8 @@ static inline BtSurveyResult surveyBtUart2WithClockVote(ReadGccFn readGcc,
+     vs.dmaModeEn = readUart(kBtUart2Base, kGeniDmaModeEn);
+     vs.hwParam0 = readUart(kBtUart2Base, kSeHwParam0);
+     vs.hwParam1 = readUart(kBtUart2Base, kSeHwParam1);
++    inspect();
++    if (vs.sampled && run && !run(r, vs, context)) vs.restored = false;
+     return r;
+   }
+ 
+@@ -315,6 +339,9 @@ static inline BtSurveyResult surveyBtUart2WithClockVote(ReadGccFn readGcc,
+       vs.dmaModeEn = readUart(kBtUart2Base, kGeniDmaModeEn);
+       vs.hwParam0 = readUart(kBtUart2Base, kSeHwParam0);
+       vs.hwParam1 = readUart(kBtUart2Base, kSeHwParam1);
++      inspect();
++      // An active engine must retain its clock until restart.
++      if (vs.sampled && run && !run(r, vs, context)) return r;
+     }
+   }
+ 
+diff --git a/board/gaokun3/native/GaokunSession.cpp b/board/gaokun3/native/GaokunSession.cpp
+index 6e7c713..b913fdb 100644
+--- a/board/gaokun3/native/GaokunSession.cpp
++++ b/board/gaokun3/native/GaokunSession.cpp
+@@ -26,6 +26,7 @@ extern "C" uint64_t gk_swap_stats[gkswap::Count];
+ #include "GaokunGeniSpi.h"
+ #include "GaokunReadBus.h"
+ #include "GaokunPeriphBridge.h"
++#include "GaokunBtLoop.h"
+ // kern/queue.h defines enqueue/dequeue as function-like macros.
+ #pragma push_macro("enqueue")
+ #pragma push_macro("dequeue")
+@@ -205,6 +206,79 @@ struct GccVoteBus {
+     void delayUs(unsigned us) { IODelay(us); }
+ };
+ 
++// No GPIO, DMA or wrapper clock access through this bus.
++struct BtLoopBus {
++    IOMemoryMap *window=nullptr;
++    ~BtLoopBus() { if(window)window->release(); }
++    bool map() {
++        constexpr uint32_t base=0x00988000U;
++        IODeviceMemory *mem=IODeviceMemory::withRange(base,0x1000U);
++        window=mem?mem->map(kIOMapAnywhere | kIOMapInhibitCache):nullptr;
++        if(mem)mem->release();
++        return window && window->getVirtualAddress() && window->getPhysicalAddress()==base &&
++               window->getLength()==0x1000U &&
++               (window->getMapOptions()&kIOMapCacheMask)==kIOMapInhibitCache;
++    }
++    uint32_t read(unsigned off) const {
++        if(!window || (off&3u) || off>=0x1000u)return UINT32_MAX;
++        uint32_t v=reinterpret_cast<volatile const uint32_t *>(window->getVirtualAddress())[off/4U];
++        __asm__ volatile("dsb ld" ::: "memory");
++        return v;
++    }
++    void write(unsigned off,uint32_t value) {
++        using namespace gaokun::bt::geni_uart;
++        switch(off) {
++        case kForceDefault:case kCgcCtrl:case kOutputCtrl:case kLoopback:
++        case kByteGran:case kTxTransCfg:case kTxWordLen:case kTxStopBitLen:
++        case kTxParityCfg:case kTxPack0:case kTxPack1:case kRxTransCfg:
++        case kRxWordLen:case kRxParityCfg:case kRxPack0:case kRxPack1:
++        case kRxStaleCnt:case kTxWatermark:case kRxWatermark:case kRxRfrWatermark:
++        case kSeIrqEn:case kMIrqEn:case kSIrqEn:case kMIrqClear:case kSIrqClear:
++        case kClkSel:case kSerMClkCfg:case kSerSClkCfg:case kManualRfr:
++        case kTxTransLen:case kMCmd0:case kSCmd0:case kMCmdCtrl:case kSCmdCtrl:
++        case kTxFifo0:break;
++        default:return;
++        }
++        reinterpret_cast<volatile uint32_t *>(window->getVirtualAddress())[off/4U]=value;
++        __asm__ volatile("dsb st" ::: "memory");
++    }
++    void delayUs(unsigned us) { IODelay(us); }
++    bool setRootClock(uint32_t rate,uint32_t &hz) const {
++        hz=19200000U; // Caller checked the unchanged BT3 clock profile.
++        return rate==120000u;
++    }
++};
++
++bool btLoopRun(const GkPeriphBridge::BtSurveyResult &r,
++               const GkPeriphBridge::BtVoteSurvey &vs,void *context) {
++    char *out=static_cast<char *>(context);
++    if(r.fwRev!=0x204u || r.ifDisable || r.geniStatus || vs.dmaDebug ||
++       vs.gsi || vs.dmaModeEn || vs.txStatus || vs.rxStatus ||
++       vs.hwParam0!=0x20202864u || vs.hwParam1!=0x20204800u ||
++       vs.rcgCmd || vs.rcgCfg!=0x100000u || vs.dfs!=0x8020u ||
++       vs.mclk!=0x11u || vs.sclk) {
++        snprintf(out,96,"BT4 stage=profile");
++        return true;
++    }
++    gaokun::ReadBus pins;
++    if(!pins.map(0x0f178000u,0x10000u) || pins.read(0x1000)!=1 ||
++       pins.read(0x2000)!=1 || pins.read(0x3000)!=1 || pins.read(0x4000)!=1 ||
++       pins.read(0xd000)!=1 || pins.read(0xd004)!=0) {
++        snprintf(out,96,"BT4 stage=pins");
++        return true;
++    }
++    BtLoopBus bus;
++    if(!bus.map()) {
++        snprintf(out,96,"BT4 stage=map");
++        return true;
++    }
++    auto result=gaokun::bt::loopFifo(bus);
++    snprintf(out,96,"BT4 stage=%s idle=%u restore=%u st=%x tx=%x rx=%x",
++             result.stage,unsigned(result.idle),unsigned(result.restored),
++             result.status,result.tx,result.rx);
++    return result.idle;
++}
++
+ // B1/B2 non-invasive surveys: caller passes only explicit boot-arg opted-in
+ // ranges. btMode=1 is strictly read-only; btMode=2 adds a reversible RMW
+ // GCC APPS clock vote for QUP0 SE2 (still zero UART/GPIO/BT_EN writes).
+@@ -220,7 +294,7 @@ void surveyPeripherals(char (*rows)[96], unsigned btMode, bool usbc) {
+     gaokun::ReadBus gcc;
+     const bool gccMapped = gcc.map(PB::kGccBase, PB::kGccMapLen);
+     const auto readGcc = [&](uint64_t, uint32_t off) { return gcc.read(off); };
+-    if (btMode == 2U) {
++    if (btMode == 2U || btMode == 3U || btMode == 4U) {
+         GccVoteBus voteBus;
+         if (!gccMapped) {
+             snprintf(rows[0], 96, "BT0 ok=0 rst=0 gcc-map=0");
+@@ -237,8 +311,25 @@ void surveyPeripherals(char (*rows)[96], unsigned btMode, bool usbc) {
+                 auto r = PB::surveyBtUart2WithClockVote(
+                     readGcc, voteBus,
+                     [&](uint64_t, uint32_t off) { return bus.read(off); },
+-                    pol, vs);
++                    pol, vs, 200u, btMode >= 3U,
++                    btMode == 4U ? btLoopRun : nullptr,rows[6]);
+                 PB::formatBtVoteRow(rows[0], 96, r, vs);
++                if (vs.sampled) {
++                    snprintf(rows[3],96,"BT1 p1=%x if=%x st=%x dbg=%x gsi=%x tx=%x rx=%x",
++                             vs.hwParam1,r.ifDisable,r.geniStatus,vs.dmaDebug,vs.gsi,
++                             vs.txStatus,vs.rxStatus);
++                    snprintf(rows[4],96,"BT2 rc=%x/%x mnd=%x/%x/%x dfs=%x div=%x/%x",
++                             vs.rcgCmd,vs.rcgCfg,vs.m&0xffffu,vs.n&0xffffu,vs.d&0xffffu,
++                             vs.dfs,vs.mclk,vs.sclk);
++                    // SC8280XP QUP2 GPIO121..124 and BT_EN GPIO133. No pin changes.
++                    gaokun::ReadBus pins;
++                    if (pins.map(0x0f178000u,0x10000u)) {
++                        snprintf(rows[5],96,"BT3 mux=%x/%x/%x/%x en=%x/%x",
++                                 pins.read(0x1000),pins.read(0x2000),
++                                 pins.read(0x3000),pins.read(0x4000),
++                                 pins.read(0xd000),pins.read(0xd004));
++                    } else snprintf(rows[5],96,"BT3 map=0");
++                }
+             }
+         }
+     } else if (btMode == 1U) {
+@@ -581,7 +672,7 @@ void run(void *,wait_result_t) {
+     bool sawRotation=false;
+     const bool dpuProbe=enabled("gaokun-dpu-probe") || mdssRoute || dpu120;
+     static char surveyRows[2][96];
+-    static char periphRows[3][96],portRows[2][96];
++    static char periphRows[7][96],portRows[2][96];
+     unsigned portReset=0,cover=0;
+     PE_parse_boot_argn("gaokun-usbc-reset",&portReset,sizeof(portReset));
+     PE_parse_boot_argn("gaokun-cover",&cover,sizeof(cover));
+@@ -590,7 +681,7 @@ void run(void *,wait_result_t) {
+         (!portReset || wifiMode<2);
+     unsigned btSurveyMode = 0U;
+     PE_parse_boot_argn("gaokun-bt-survey",&btSurveyMode,sizeof(btSurveyMode));
+-    if (btSurveyMode > 2U) btSurveyMode = 0U;
++    if (btSurveyMode > 4U) btSurveyMode = 0U;
+     const bool btSurvey = (btSurveyMode != 0U);
+     const bool usbcSurvey = enabled("gaokun-usbc-survey");
+     // B3: explicit, memory-only audio admission decision.  No clock, MMIO,
+@@ -649,7 +740,7 @@ void run(void *,wait_result_t) {
+         // Mixed mode adds COHR/COHA/COHP/COHS/COHT alongside two COH rows.
+         // NMP, RGB565 latch/CPU handoff, DFQ, DRATE, DTS and DPU4.
+         // DSIP, DFET and DTR on a user-requested rate transition.
+-        static char rows[139][96]; // DSW, DE2, optional A2F/A2R/A2W, WCA, WSQ, A2O and MT
++        static char rows[143][96]; // DSW, DE2, optional A2F/A2R/A2W, WCA, WSQ, A2O and MT
+         bzero(rows,sizeof(rows));
+         auto *p=now.pid;
+         snprintf(rows[0],96,GK3_RELEASE " root=%d storage=%u cache=%d/%d Data=%d/%d App=%d/%d",
+@@ -679,6 +770,12 @@ void run(void *,wait_result_t) {
+         // (8 probe + 15 IPCR/W5 + 2 W6 rows) ahead of variable optional telemetry.
+         static_assert((6 + 25) * sizeof(rows[0]) < 4044 && (19 + 23) * sizeof(rows[0]) < 4044);
+         if(w4Rows && !wifiExtra)count+=gaokun_wifi_w1_rows(rows+count);
++        if(btSurvey || usbcSurvey) {
++            for(const auto &line : periphRows) {
++                if(!line[0])continue;
++                memcpy(rows[count++],line,sizeof(line));
++            }
++        }
+         gaokun_parallel_sample(rows[count++],96);
+         count+=gaokun_gpu_cost_sample(rows+count);
+         gaokun_bl_stats(rows[count++],96);
+@@ -869,13 +966,6 @@ void run(void *,wait_result_t) {
+                 },rows[count],96))++count;
+             } else if(!desktop)cadence.havePrevious=false;
+         }
+-        if(btSurvey || usbcSurvey) {
+-            for(unsigned i=0;i<3;++i) {
+-                if(!periphRows[i][0])continue;
+-                memcpy(rows[count],periphRows[i],sizeof(periphRows[i]));
+-                ++count;
+-            }
+-        }
+         if(portCheck) for(auto &port:portRows) {
+             if(port[0])memcpy(rows[count++],port,96);
+         }
+diff --git a/tests/gaokun_bt_uart_fifo.cpp b/tests/gaokun_bt_uart_fifo.cpp
+new file mode 100644
+index 0000000..cf6b091
+--- /dev/null
++++ b/tests/gaokun_bt_uart_fifo.cpp
+@@ -0,0 +1,144 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "../board/gaokun3/native/GaokunGeniUart.h"
++#include "../board/gaokun3/native/GaokunBtQca.h"
++#include "../board/gaokun3/native/GaokunBtLoop.h"
++#include <cassert>
++#include <vector>
++using namespace gaokun::bt;
++using namespace gaokun::bt::geni_uart;
++struct Bus {
++    uint32_t r[1024]{};
++    unsigned echoMode=0;
++    uint32_t hz=96000000;
++    std::vector<uint8_t> tx,rx;
++    unsigned pops=0, stopMode=0, cancels=0, aborts=0, writes=0;
++    Bus() {
++        r[kFwRevRo/4]=0x204;
++        r[kSeHwParam0/4]=0x20202864;
++        r[kSeHwParam1/4]=0x00200000;
++    }
++    void delayUs(unsigned){}
++    bool setRootClock(uint32_t,uint32_t &out){out=hz;return true;}
++    uint32_t read(unsigned off){
++        if(off==kRxFifoStatus && !rx.empty())
++            return 0x80000000u | unsigned(rx.size()%4)<<28 | unsigned((rx.size()+3)/4);
++        if(off==kRxFifo0) {
++            assert(!rx.empty());
++            ++pops;
++            uint32_t v=0;
++            for(unsigned k=0;k<4 && !rx.empty();++k) {
++                v|=unsigned(rx.front())<<(8*k);
++                rx.erase(rx.begin());
++            }
++            return v;
++        }
++        return r[off/4];
++    }
++    void write(unsigned off,uint32_t val){
++        ++writes;
++        if(off==kSCmdCtrl) {
++            if(val==kCmdCancel)++cancels;
++            if(val==kCmdAbort)++aborts;
++            if(!stopMode || (stopMode==1 && val==kCmdAbort))r[kStatus/4]&=~kStatusSActive;
++        }
++        if(off==kSIrqClear)r[kSIrqStatus/4]&=~val;
++        if(off==kMIrqClear)r[kMIrqStatus/4]&=~val;
++        if(off==kSCmd0)r[kStatus/4]|=kStatusSActive;
++        if(off==kTxFifo0){
++            for(unsigned j=0;j<4 && tx.size()<r[kTxTransLen/4];++j) {
++                unsigned cfg=r[(j<2?kTxPack0:kTxPack1)/4];
++                unsigned vec=(cfg>>(10*(j%2)))&1023;
++                assert(((vec>>1)&15)==7 && (vec>>5)==8*j && !(vec&16));
++                tx.push_back(uint8_t(val>>(vec>>5)));
++                if(echoMode) {
++                    assert(read(kLoopback)==3 && read(kTxTransCfg)==2);
++                    rx.push_back(tx.back()^(echoMode==2));
++                }
++                if(vec&1)break;
++            }
++            if(tx.size()==r[kTxTransLen/4])r[kMIrqStatus/4]=1;
++        }
++        r[off/4]=val;
++    }
++};
++int main(){
++    for(unsigned i=0;i<6;++i) {
++        Bus m;
++        m.echoMode=i==0?0:i==2?2:1;
++        m.hz=19200000;
++        m.r[kSerMClkCfg/4]=0x11;
++        if(i==3)m.r[kSeGsiEventEn/4]=1;
++        if(i==4)m.stopMode=2;
++        if(i==5)m.r[kMIrqStatus/4]=1;
++        auto res=loopFifo(m);
++        if(i==3 || i==5) {
++            assert(!m.writes && !strcmp(res.stage,"busy"));
++        } else if(i==4) {
++            assert(!res.idle && !res.restored && m.aborts==1);
++        } else {
++            assert(res.idle && res.restored && m.read(kSerMClkCfg)==0x11 && !m.read(kLoopback));
++            assert(!strcmp(res.stage,i==0?"rx":i==2?"mismatch":"pass"));
++        }
++    }
++    Bus bus;
++    GeniUart2Transport<Bus> transport(bus,20);
++    assert(!transport.initFifo() && transport.clkDiv()==52);
++    assert(bus.read(kTxPack0)==bus.read(kRxPack0) && bus.read(kTxPack1)==bus.read(kRxPack1));
++    bus.rx={4,14,18,1,0,0xfc,0,0x19,0,1,2,3,4,5,6,7,8,9,10,11,12};
++    Wcn6855BtDriver<decltype(transport)> radio(transport);
++    QcaSocVersion v{};
++    assert(radio.probeSocVersion(v)==BtStatus::Ok);
++    assert((bus.tx==std::vector<uint8_t>{1,0,0xfc,1,0x19}));
++    assert(v.socId==0x0c0b0a09 && v.romVer==0x807);
++    // Mixed read sizes leave a partial FIFO word buffered across calls.
++    for(int i=0;i<120;++i)bus.rx.push_back(i);
++    uint8_t out[120]{};
++    assert(transport.readBytes(out,1));
++    for(unsigned i=1;i<117;i+=4)assert(transport.readBytes(out+i,4));
++    assert(transport.readBytes(out+117,3));
++    for(int i=0;i<120;++i)assert(out[i]==i);
++    bus.r[kRxFifoStatus/4]=33;
++    assert(!transport.readBytes(out,1));
++    bus.r[kRxFifoStatus/4]=0xd0000001;
++    assert(!transport.readBytes(out,1));
++    for(unsigned off: {kDmaModeEn,kSeHwParam0,kSeHwParam1}){
++        Bus failed;
++        failed.r[off/4]=0xffffffffu;
++        GeniUart2Transport<Bus> dev(failed,20);
++        assert(dev.initFifo() && !dev.ready());
++        assert(!failed.read(kForceDefault) && !failed.read(kSCmd0));
++    }
++    for(unsigned count=1;count<=128;++count) {
++        for(unsigned stride=1;stride<=8;++stride) {
++            Bus fifo;
++            GeniUart2Transport<Bus> dev(fifo,20);
++            assert(!dev.initFifo());
++            for(unsigned x=0;x<count;++x)fifo.rx.push_back(uint8_t(x));
++            uint8_t buf[128]{};
++            for(unsigned x=0;x<count;x+=stride)
++                assert(dev.readBytes(buf+x,(count-x<stride)?count-x:stride));
++            for(unsigned x=0;x<count;++x)assert(buf[x]==x);
++            assert(fifo.rx.empty() && fifo.pops==(count+3)/4);
++        }
++    }
++    assert(transport.stopFifo() && !transport.ready() && bus.cancels==1 && !bus.aborts);
++    for(unsigned mode=0;mode<3;++mode) {
++        Bus mock;
++        mock.stopMode=mode;
++        GeniUart2Transport<Bus> dev(mock,20);
++        assert(!dev.initFifo());
++        assert(dev.initFifo());
++        assert(dev.stopFifo()==(mode!=2));
++        assert(!dev.ready() && mock.cancels==1 && mock.aborts==(mode!=0));
++    }
++    for(unsigned off: {kDmaModeEn,kSeGsiEventEn,kRxFifoStatus,kTxFifoStatus,kStatus}){
++        Bus busy;
++        busy.r[off/4]=1;
++        GeniUart2Transport<Bus> dev(busy,20);
++        assert(dev.initFifo() && dev.stopFifo() && !busy.writes);
++    }
++    Bus slow;
++    slow.hz=19200000;
++    GeniUart2Transport<Bus> other(slow,20);
++    assert(other.initFifo() && !other.ready());
++}

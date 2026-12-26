@@ -17,7 +17,7 @@ struct Votes {
 };
 
 int main() {
-    for(unsigned mode=0;mode<6;++mode) {
+    for(unsigned mode=0;mode<7;++mode) {
         Votes bus{mode==3?0x9180u:0x8100u,0,mode==1};
         unsigned reads=0;
         auto clock=[&](uint64_t base,unsigned off)->unsigned {
@@ -38,14 +38,18 @@ int main() {
         policy.btMode=mode==4?pb::BringupMode::Disabled:pb::BringupMode::ReadOnlySurvey;
         pb::BtVoteSurvey sv{};
         if(!mode)assert(pb::uart2ClockHalted(clock)==5);
-        auto result=pb::surveyBtUart2WithClockVote(clock,bus,uart,policy,sv,4,true);
+        auto result=pb::surveyBtUart2WithClockVote(clock,bus,uart,policy,sv,4,true,
+            [](const pb::BtSurveyResult &,const pb::BtVoteSurvey &,void *ctx){
+                return *static_cast<unsigned *>(ctx)!=6;
+            },&mode);
         char line[96]={};
         pb::formatBtVoteRow(line,sizeof(line),result,sv);
         puts(line);
         assert(!result.resetTouched);
-        assert(result.valid==(mode==0 || mode==3));
+        assert(result.valid==(mode==0 || mode==3 || mode==6));
         assert(sv.sampled==result.valid);
         assert(reads==(result.valid?12u:mode==5?6u:0u));
+        if(mode==6) {assert(!sv.restored && bus.word==0x49180u);continue;}
         assert(bus.word==(mode==3?0x49180u:mode==4 || mode==1?0x8100u:mode==2?0x8180u:0x48180u));
         if(mode==3 || mode==4)assert(bus.writes==0);
     }
