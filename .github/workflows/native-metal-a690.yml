@@ -36,9 +36,9 @@ jobs:
           df -h .
           git init -q port
           cd port
-          git fetch -q --depth=1 https://github.com/gaokun3/macos.git e015865e34ddb98bf7b58850dd03d9f96e558240
+          git fetch -q --depth=1 https://github.com/gaokun3/macos.git 70afb37f90d261ba17926305ddfbfafebf843d1b
           git checkout -q --detach FETCH_HEAD
-          test "$(git rev-parse HEAD)" = e015865e34ddb98bf7b58850dd03d9f96e558240
+          test "$(git rev-parse HEAD)" = 70afb37f90d261ba17926305ddfbfafebf843d1b
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"
           mkdir -p .build/26C62
@@ -65,7 +65,7 @@ jobs:
       - uses: actions/cache/restore@v4
         id: pins
         with:
-          key: e015865e-arm64-xcode266-mesa-01
+          key: 70afb37f-arm64-xcode266-mesa-01
           path: |
             port/.build/src
             port/.build/upstream
@@ -92,7 +92,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: steps.pins.outputs.cache-hit != 'true'
         with:
-          key: e015865e-arm64-xcode266-mesa-01
+          key: 70afb37f-arm64-xcode266-mesa-01
           path: |
             port/.build/src
             port/.build/upstream
@@ -141,19 +141,28 @@ jobs:
           t = t.replace(old, """(Compact ? (trialQseedRev && (owned ? blend[0]==0 : (op ^ wantQseed)==0x80000000U))
                                           : ((op ^ wantQseed) == 0x80000000U || (owned && blend[0]==0)))""")
           p.write_text(t)
-          p = Path("tools/_lib/device_package.py")
-          t = p.read_text()
-          assert t.count("            307\n            - int(BUFFER_OVERRIDE in nm)") == 1
-          assert t.count("from cover_abi import BUFFER_OVERRIDE, DMA_OVERRIDE, MMIO32") == 1
-          t = t.replace("from cover_abi import BUFFER_OVERRIDE, DMA_OVERRIDE, MMIO32",
-                        "from cover_abi import BUFFER_OVERRIDE, DMA_OVERRIDE, MMIO32, PIPE_IMPORTS")
-          t = t.replace("            307\n", "            303 + len(PIPE_IMPORTS)  # 307 originally included four direct USB methods\n")
-          t = t.replace("from cover_abi import PIPE_IMPORTS, verify_final", "from cover_abi import verify_final")
-          p.write_text(t)
           PY
           git diff --stat
           git diff -- board/gaokun3/display/GaokunDpuUbwcRot.h
           make kernel
+        id: package
+      - name: Validate optional Wi-Fi and OSK selection
+        run: |
+          cd port
+          NATIVE_METAL_A690_DESKTOP=1 PYTHONPATH=tools/_lib python3 - <<'PY'
+          from pathlib import Path
+          import json, hashlib, shutil
+          import device_package as package
+          folder = package.OUT / (package.OUT / 'candidate').read_text().strip()
+          bound = package.service_trust(folder, {'gaokun-wifi':'5','gaokun-osk':'1'})
+          assert bound.name == 'Wifi.trustcache'
+          report = json.loads((folder / 'kernel.json').read_bytes())
+          native = Path(report['native'])
+          if native.exists():
+              assert hashlib.sha256(native.read_bytes()).hexdigest() == report['inputs']['native_sha256']
+              shutil.copyfile(native, folder / 'mach.kernel')
+          print("Service trust verified", bound.name, hashlib.sha256(bound.read_bytes()).hexdigest())
+          PY
           grep -c '^.set ' .build/native/*/StorageAddresses.S
           find .build/gaokun3/gaokun3 -name OriginalUsbXhciABI.h -exec shasum -a 256 {} \;
       - name: Collect build status
@@ -179,7 +188,7 @@ jobs:
             port/.build/native/*/device.json
             port/.build/native/*/StorageAddresses.S
       - uses: actions/upload-artifact@v4
-        if: success()
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         with:
           name: upstream-build
           retention-days: 3
@@ -192,6 +201,9 @@ jobs:
             port/.build/native/*/device.json
             port/.build/native/*/StorageAddresses.S
             port/.build/gaokun3/gaokun3/*/*/tree/build/gaokun3/OriginalUsbXhciABI.h
+            port/.build/native/*/Wifi.trustcache
+            port/.build/native/*/Keyboard.trustcache
+            port/.build/native/*/Release.trustcache
             port/.build/native/*/mach.kernel
             port/.build/native/candidate
             port/.build/native/Desktop.gpuaddon
