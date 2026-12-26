@@ -42,7 +42,7 @@ jobs:
           source = pathlib.Path("tools/_lib/release_apfs.py")
           constants = {}
           for node in ast.parse(source.read_text()).body:
-              if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("LEGACY_SYSTEM", "LEGACY_DATA", "LEGACY_BYTES", "LEGACY_LAYOUT"):
+              if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("LEGACY_SYSTEM", "LEGACY_DATA", "LEGACY_START", "LEGACY_BYTES", "LEGACY_LAYOUT"):
                   exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), {"__builtins__": {}}, constants)
           layout = constants["LEGACY_LAYOUT"]
           assert layout["bytes"] == 135967801344
