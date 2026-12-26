@@ -1,250 +1,102 @@
-name: NativeMetal A690
-on:
-  workflow_dispatch:
-    inputs:
-      shaders:
-        type: boolean
-        description: Build kernel display shaders instead of the plugin
-        default: false
-
+name: Clean Gaokun3 upstream build
+on: workflow_dispatch
 permissions:
   contents: read
-
 jobs:
-  plugin:
+  upstream:
     runs-on: macos-26
     timeout-minutes: 100
-    env:
-      GK3_OS: 26C62
-      PYTHONDONTWRITEBYTECODE: "1"
-      HOMEBREW_NO_AUTO_UPDATE: "1"
     defaults:
       run:
         shell: bash
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      CARGO_NET_OFFLINE: "false"
+      GK3_OS: 26C62
+      JOBS: "3"
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Check Apple toolchain
+      - name: Fresh checkout and Xcode
         run: |
           set -euo pipefail
-          uname -m
+          uname -am
           test "$(uname -m)" = arm64
           xcodebuild -version
-          xcrun --sdk macosx --show-sdk-version
-          sdk=$(xcrun --sdk macosx --show-sdk-path)
-          test -s "$sdk/System/Library/PrivateFrameworks/IOGPU.framework/IOGPU.tbd" || {
-            echo "::error::Selected SDK lacks IOGPU.tbd required by UniXNU"
-            exit 1
-          }
-          for tool in bison ninja llvm pkgconf flex glslang; do
-            brew list --versions "$tool" >/dev/null || brew install "$tool"
-          done
-          glslangValidator --version
-          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
-          echo "RUSTUP_HOME=$PWD/port/.build/rustup" >> "$GITHUB_ENV"
-
-      - name: Fetch pinned sources and stage A690
-        run: |
-          set -euo pipefail
-          rev=01d52c935db553bb433c8726e11fb5d4c69c64c4
+          xcrun -find iig
+          xcrun -find migcom
+          df -h .
           git init -q port
           cd port
-          git fetch --depth=1 https://github.com/gaokun3/macos.git "$rev"
-          git checkout -q --detach "$rev"
-          catalog=drivers/gpu/drm/msm/adreno/a6xx_catalog.c
-          target=".local/refs/gaokun3-linux/$catalog"
-          curl -fsSL --retry 3 --create-dirs -o "$target" \
-            "https://raw.githubusercontent.com/gaokun3-dev/linux/63f4921e1189c5f6b5686feb732efdaf31d4b557/$catalog"
-          echo "1365dfe690b1830fcaa98eea933b8a4408df1312594ac3d12b4673445a4de2dd  $target" | shasum -a 256 -c -
-          PYTHONPATH=tools python - <<'PY'
-          import subprocess as sp
-          import build_nm_a690_plugin as p
-          for name, rev in p.PINS.items():
-              path = p.REFS / name
-              url = "https://github.com/UniXNU/" + name.removesuffix("-latest") + ".git"
-              sp.run(["git", "init", "-q", path], check=True)
-              sp.run(["git", "-C", path, "fetch", "--depth=1", url, rev], check=True)
-              sp.run(["git", "-C", path, "checkout", "--detach", rev], check=True)
-          p.check_pins()
-          p.OUT_ROOT.mkdir(parents=True)
-          p.stage_full_a690_tree(p.OUT_ROOT)
+          git fetch -q --depth=1 https://github.com/gaokun3/macos.git e015865e34ddb98bf7b58850dd03d9f96e558240
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = e015865e34ddb98bf7b58850dd03d9f96e558240
+          test ! -e .build
+          echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"
+          mkdir -p .build/26C62
+          python3 - <<'PY'
+          import ast, json, pathlib
+          source = pathlib.Path("tools/_lib/release_apfs.py")
+          constants = {}
+          for node in ast.parse(source.read_text()).body:
+              if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("LEGACY_SYSTEM", "LEGACY_DATA", "LEGACY_BYTES", "LEGACY_LAYOUT"):
+                  exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), {"__builtins__": {}}, constants)
+          layout = constants["LEGACY_LAYOUT"]
+          assert layout["bytes"] == 135967801344
+          pathlib.Path(".build/26C62/layout.json").write_text(json.dumps(layout))
           PY
-
-      - name: Prepare offline Rust dependencies
-        if: ${{ !inputs.shaders }}
+      - name: Host tools
         run: |
           set -euo pipefail
-          cd port
+          for tool in bison ninja llvm pkgconf flex glslang lld dtc meson mtools zstd; do
+            brew list --versions "$tool" >/dev/null || brew install "$tool"
+          done
+          for tool in bison flex lld; do echo "$(brew --prefix "$tool")/bin" >> "$GITHUB_PATH"; done
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
-          cargo +1.98.0 fetch --manifest-path .build/nm_a690_plugin/src/Cargo.toml
-          std="$(rustc +1.98.0 --print sysroot)/lib/rustlib/src/rust/library"
-          RUSTC_BOOTSTRAP=1 cargo +1.98.0 fetch --manifest-path "$std/Cargo.toml"
-
-      - name: Build pinned Mesa compiler archives
-        run: |
-          set -euo pipefail
-          cd port
-          python - <<'PY'
-          import runpy
-          from pathlib import Path
-          tree = Path(".local/refs/UniXNU-latest").resolve()
-          for name in ("Adreno740", "GopFramebuffer"):
-              dest = tree / "drivers" / name
-              if dest.is_dir():
-                  dest.rmdir()  # only an empty submodule placeholder
-              dest.symlink_to(tree.parent / (name + "-latest"))
-          api = runpy.run_path(str(tree / "scripts/build-native-metal-plugin.py"))
-          api["ensure_mesa_compiler_archives"](api["DEFAULT_MESA_ARM64E"],
-                                               api["DEFAULT_MESA_SRC"], target="macos27")
-          if "${{ inputs.shaders }}" == "true":
-              import subprocess
-              def xcrun(*args):
-                  return subprocess.check_output(["xcrun", *args], text=True).strip()
-              api["ensure_host_mesa_compiler_archives"](
-                  Path(".build/build/mesa-tu").resolve(), api["DEFAULT_MESA_SRC"],
-                  {"clang": xcrun("--find", "clang"), "clang++": xcrun("--find", "clang++"),
-                   "sdk": xcrun("--sdk", "macosx", "--show-sdk-path")})
-          # Restore the original submodule placeholders before checking pins again.
-          for name in ("Adreno740", "GopFramebuffer"):
-              dest = tree / "drivers" / name
-              if not dest.is_symlink() or dest.resolve() != tree.parent / (name + "-latest"):
-                  raise RuntimeError(f"Unexpected driver path: {dest}")
-              dest.unlink()
-              dest.mkdir()
-          for name in ("build/mesa-tu-macos27", ".cache/mesa-work"):
-              dest = Path(".build") / name
-              dest.parent.mkdir(parents=True, exist_ok=True)
-              dest.symlink_to(tree / name)
-          PY
-
-      - name: Compile and verify display shaders
-        if: inputs.shaders
-        run: |
-          set -euo pipefail
-          cd port
-          brew list --versions zstd >/dev/null || brew install zstd
-          PYTHONPATH=tools python - <<'PY'
-          import hashlib, json, subprocess, tarfile
-          from pathlib import Path
-          import nm_kernel, rotate_gpu, nm_air_a690, rotate565, rotate565_tiled, ubwc4_pack_a690
-          pins = json.loads(Path("sources.json").read_text())
-          for repo in ("UniXNU/AdrenoMetal", "UniXNU/GopFramebuffer", "xVanTuring/Adreno650"):
-              dest = Path(".build/src") / repo.split("/")[1]
-              subprocess.run(["git", "init", "-q", dest], check=True)
-              git = ["git", "-C", dest]
-              subprocess.run(git + ["fetch", "--depth=1", f"https://github.com/{repo}.git", pins[repo]], check=True)
-              subprocess.run(git + ["checkout", "--detach", pins[repo]], check=True)
-          rotate_gpu.build()
-          # Request the allocation alignment required by NativePair, keeping
-          # the original padded row pitch and all positive and negative tests.
-          test = Path("tests/nm_rotate_queue.mm")
-          code = test.read_text()
-          mark = "(__bridge NSString *)kIOSurfaceWidth: @(w),"
-          size = "(__bridge NSString *)kIOSurfaceAllocSize: @(((w*bpp+pad)*h+page-1)/page*page),"
-          if code.count(mark) != 1:
-              raise ValueError("unexpected surface fixture")
-          test.write_text(code.replace(mark, size + "\n        " + mark))
-          subprocess.run(["python", "tools/nm_air_a690.py", "--rotate", "--queue"], check=True)
-          rotate565.build()
-          rotate565_tiled.build()
-          ubwc4_pack_a690.build()
-          import struct
-          name = "GaokunPackedTiledIR3.inc"
-          folder, expected = nm_kernel.ROTATE_INPUTS[name]
-          path = Path(folder) / name
-          if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-              raw = Path("prebuilt/A690/packedTiledCode.ir3").read_bytes()
-              if hashlib.sha256(raw).hexdigest() != "a3f74c7a01d19976081a1c4e4957962e670f31fcb5c1dbbab8d3ddcb355d52eb":
-                  raise ValueError("unexpected tiled program")
-              head, sep, body = path.read_text().partition("constexpr uint32_t packedTiledCode[] = {")
-              old, close, tail = body.partition("};")
-              if not sep or not close:
-                  raise ValueError("unexpected IR3 format")
-              words = "".join(f"0x{w:08x}u," for w in struct.unpack("<256I", raw))
-              print("Comparing published IR3 against generated instructions:", old == words, tail)
-              candidate = (head + sep + words + close + tail).encode()
-              if hashlib.sha256(candidate).hexdigest() == expected:
-                  print("Using exact published tiled IR3 with verified metadata")
-                  path.write_bytes(candidate)
-          with tarfile.open("../A690-shaders.tar.gz", "w:gz") as archive:
-              for name, (folder, expected) in nm_kernel.ROTATE_INPUTS.items():
-                  path = Path(folder) / name
-                  actual = hashlib.sha256(path.read_bytes()).hexdigest()
-                  if actual != expected:
-                      raise ValueError(f"{name}: {actual} != {expected}")
-                  print("PASS", name, actual)
-                  if folder.startswith(".build/native/"):
-                      archive.add(path, arcname=str(path.relative_to(".build/native")))
-          PY
-
-      - uses: actions/upload-artifact@v4
-        if: failure() && inputs.shaders
-        with:
-          name: shader-diagnostics
-          path: |
-            port/.build/native/*/*IR3.inc
-            port/.build/native/rotate/GaokunRotate.ll
-          include-hidden-files: true
-          retention-days: 2
-
-      - uses: actions/upload-artifact@v4
-        if: inputs.shaders
-        with:
-          name: A690-shaders
-          path: A690-shaders.tar.gz
-          if-no-files-found: error
-          retention-days: 5
-
-      - name: Host tests and signed bundle
-        if: ${{ !inputs.shaders }}
-        run: |
-          set -euo pipefail
-          cd port
-          trap 'if test -f .build/nm_a690_plugin/bundle_build.log; then tail -80 .build/nm_a690_plugin/bundle_build.log; fi' ERR
-          PYTHONPATH=tools python - <<'PY'
-          import build_nm_a690_plugin as p
-          import desktop_addon as addon
-          p.check_pins()
-          root = p.OUT_ROOT
-          src = root / "src"
-          p.test_private_memory(root, src)
-          p.run_tier_a_host_e2e(root, src)
-          p.build_signed_arm64e_bundle(root, src)
-          if not addon._nm_a690_receipt(root):
-              raise SystemExit("No verified A690 receipt")
-          PY
-          cd .build/nm_a690_plugin
-          codesign --verify --strict NativeAdrenoMetal.bundle
-          tar -czf "$GITHUB_WORKSPACE/A690.tar.gz" NativeAdrenoMetal.bundle bundle-receipt.json
-
-      - uses: actions/upload-artifact@v4
-        if: ${{ !inputs.shaders }}
-        with:
-          name: A690-signed-candidate
-          path: A690.tar.gz
-          if-no-files-found: error
-          retention-days: 5
-
-      - name: Live arm64e load and command validation
-        if: ${{ !inputs.shaders }}
+      - name: Fetch
         run: |
           cd port
-          PYTHONPATH=tools python - <<'PY'
-          import build_nm_a690_plugin as p
-          root = p.OUT_ROOT
-          p.run_tier_b_live_dlopen_probe(root, root / "src", root / "NativeAdrenoMetal.bundle")
-          PY
-
+          make fetch
+          df -h .
+      - name: SLBounce
+        run: cd port && make slbounce
+      - name: Mesa
+        run: cd port && make mesa
+      - name: Rotation shaders
+        run: cd port && make local-nm-rotate
+      - name: M8b
+        run: cd port && make plugin
+      - name: Build and package XNU
+        run: |
+          cd port
+          df -h .
+          make kernel
+      - name: Collect build status
+        if: always()
+        run: |
+          df -h .
+          cd port
+          git status --short | head -40
+          du -sh .build/* || true
+          find .build -name 'kernel*.macho' -o -name 'kernel.json' -o -name '*.gpuaddon' | head -40
+          for log in .build/gaokun3/gaokun3/*/*/logs/*.log; do
+            if test -f "$log"; then echo "$log"; tail -5 "$log" | cut -c1-280; fi
+          done
       - uses: actions/upload-artifact@v4
-        if: failure()
+        if: success()
         with:
-          name: A690-build-log
-          path: |
-            port/.build/nm_a690_plugin/bundle_build.log
-            port/.local/refs/UniXNU-latest/build/mesa-tu-macos27/meson-logs/meson-log.txt
-          include-hidden-files: true
-          if-no-files-found: ignore
+          name: upstream-build
           retention-days: 3
+          include-hidden-files: true
+          if-no-files-found: error
+          path: |
+            port/.build/gaokun3/gaokun3/*/*/kernel/kernel.json
+            port/.build/gaokun3/gaokun3/*/*/kernel/kernel.map.json
+            port/.build/gaokun3/gaokun3/*/*/kernel/mach.kernel
+            port/.build/native/Desktop.gpuaddon
+            port/.build/nm_a690_plugin/bundle-receipt.json
+            port/.build/efi/slbounce/Gaokun3SlBounce.efi
+
