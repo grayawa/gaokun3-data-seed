@@ -49,17 +49,17 @@ jobs:
       - name: Fetch pinned sources and stage A690
         run: |
           set -euo pipefail
-          rev=01d52c935db553bb433c8726e11fb5d4c69c64c4
+          rev=69c9361fc781efbcbab10b8d0de173c48407dd8d
           git init -q port
           cd port
           git fetch --depth=1 https://github.com/gaokun3/macos.git "$rev"
           git checkout -q --detach "$rev"
           catalog=drivers/gpu/drm/msm/adreno/a6xx_catalog.c
-          target=".local/refs/gaokun3-linux/$catalog"
+          target=".build/upstream/gaokun3-linux/$catalog"
           curl -fsSL --retry 3 --create-dirs -o "$target" \
             "https://raw.githubusercontent.com/gaokun3-dev/linux/63f4921e1189c5f6b5686feb732efdaf31d4b557/$catalog"
           echo "1365dfe690b1830fcaa98eea933b8a4408df1312594ac3d12b4673445a4de2dd  $target" | shasum -a 256 -c -
-          PYTHONPATH=tools python - <<'PY'
+          PYTHONPATH=tools/_lib python - <<'PY'
           import subprocess as sp
           import build_nm_a690_plugin as p
           for name, rev in p.PINS.items():
@@ -90,7 +90,7 @@ jobs:
           python - <<'PY'
           import runpy
           from pathlib import Path
-          tree = Path(".local/refs/UniXNU-latest").resolve()
+          tree = Path(".build/upstream/UniXNU-latest").resolve()
           for name in ("Adreno740", "GopFramebuffer"):
               dest = tree / "drivers" / name
               if dest.is_dir():
@@ -126,7 +126,7 @@ jobs:
           set -euo pipefail
           cd port
           brew list --versions zstd >/dev/null || brew install zstd
-          PYTHONPATH=tools python - <<'PY'
+          PYTHONPATH=tools/_lib python - <<'PY'
           import hashlib, json, subprocess, tarfile
           from pathlib import Path
           import nm_kernel, rotate_gpu, nm_air_a690, rotate565, rotate565_tiled, ubwc4_pack_a690
@@ -204,7 +204,7 @@ jobs:
           set -euo pipefail
           cd port
           trap 'if test -f .build/nm_a690_plugin/bundle_build.log; then tail -80 .build/nm_a690_plugin/bundle_build.log; fi' ERR
-          PYTHONPATH=tools python - <<'PY'
+          PYTHONPATH=tools/_lib python - <<'PY'
           import build_nm_a690_plugin as p
           import desktop_addon as addon
           p.check_pins()
@@ -216,6 +216,8 @@ jobs:
           if not addon._nm_a690_receipt(root):
               raise SystemExit("No verified A690 receipt")
           PY
+          git -C .build/.cache/mesa-work apply --reverse --check "$PWD/patches/mesa-ir3-spill-oom.patch"
+          test -s .build/build/mesa-tu-macos27/src/freedreno/ir3/libfreedreno_ir3.a
           cd .build/nm_a690_plugin
           codesign --verify --strict NativeAdrenoMetal.bundle
           tar -czf "$GITHUB_WORKSPACE/A690.tar.gz" NativeAdrenoMetal.bundle bundle-receipt.json
@@ -232,7 +234,7 @@ jobs:
         if: ${{ !inputs.shaders }}
         run: |
           cd port
-          PYTHONPATH=tools python - <<'PY'
+          PYTHONPATH=tools/_lib python - <<'PY'
           import build_nm_a690_plugin as p
           root = p.OUT_ROOT
           p.run_tier_b_live_dlopen_probe(root, root / "src", root / "NativeAdrenoMetal.bundle")
@@ -244,7 +246,7 @@ jobs:
           name: A690-build-log
           path: |
             port/.build/nm_a690_plugin/bundle_build.log
-            port/.local/refs/UniXNU-latest/build/mesa-tu-macos27/meson-logs/meson-log.txt
+            port/.build/upstream/UniXNU-latest/build/mesa-tu-macos27/meson-logs/meson-log.txt
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 3
