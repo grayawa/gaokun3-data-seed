@@ -118,7 +118,7 @@ jobs:
         if: ${{ !cancelled() && (steps.rotate.outcome == 'success' || steps.rotate.outcome == 'failure') }}
         run: cd port && make plugin
       - name: Build and package XNU
-        if: ${{ !cancelled() && steps.rotate.outcome != 'skipped' }}
+        if: success()
         run: |
           cd port
           df -h .
@@ -135,8 +135,17 @@ jobs:
                   def shared_build(out, cfg):
                       stage(out, cfg, release.LAYOUT, Path.cwd().parent / "bindings")''')
           p.write_text(t)
+          from pathlib import Path
+          p = Path("board/gaokun3/display/GaokunDpuUbwcRot.h")
+          t = p.read_text()
+          old = "((op ^ wantQseed) == 0x80000000U || (owned && blend[0]==0))"
+          assert t.count(old)==1
+          t = t.replace(old, """(Compact ? (trialQseedRev && (owned ? blend[0]==0 : (op ^ wantQseed)==0x80000000U))
+                                          : ((op ^ wantQseed) == 0x80000000U || (owned && blend[0]==0)))""")
+          p.write_text(t)
           PY
           git diff --stat
+          git diff -- board/gaokun3/display/GaokunDpuUbwcRot.h
           make kernel
       - name: Collect build status
         if: always()
@@ -147,7 +156,7 @@ jobs:
           du -sh .build/* || true
           find .build -name 'kernel*.macho' -o -name 'kernel.json' -o -name '*.gpuaddon' | head -40
           for log in .build/gaokun3/gaokun3/*/*/logs/*.log; do
-            if test -f "$log"; then echo "$log"; tail -5 "$log" | cut -c1-280; fi
+            if test -f "$log"; then echo "$log"; tail -18 "$log" | cut -c1-280; fi
           done
       - uses: actions/upload-artifact@v4
         if: success()
@@ -161,6 +170,8 @@ jobs:
             port/.build/native/*/kernel.json
             port/.build/native/*/kernel.map.json
             port/.build/native/*/device.json
+            port/.build/native/*/StorageAddresses.S
+            port/.build/native/*/OriginalUsbXhciABI.h
             port/.build/native/*/mach.kernel
             port/.build/native/candidate
             port/.build/native/Desktop.gpuaddon
