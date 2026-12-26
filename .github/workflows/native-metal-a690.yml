@@ -15,7 +15,6 @@ jobs:
       PYTHONUNBUFFERED: "1"
       CARGO_NET_OFFLINE: "false"
       GK3_OS: 26C62
-      GK3_PIN_SERVICES: "1"
       JOBS: "3"
       RUSTUP_TOOLCHAIN: "1.98.0"
     steps:

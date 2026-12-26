@@ -30,5 +30,6 @@ stage(lib / "osk.py", '        ent = work / "agent.entitlements"', '        (wor
 stage(lib / "wifi/services.py", '        mod = t/"module"', '        check_installed_services(t)', '''        for filename in (ABSENT, SUPPLICANT):
             shutil.copyfile(Path.cwd().parent / "bindings/services" / filename, t / filename)
             (t / filename).chmod(0o755)
+            require(hashlib.sha256((t / filename).read_bytes()).hexdigest() == SERVICE_SHA256[filename], "installed service drift")
 ''')
 
