@@ -129,6 +129,7 @@ jobs:
           before = '        from shared_apfs import build as shared_build'
           assert t.count(before) == 1
           t = t.replace(before, '''        import sys
+                  from pathlib import Path
                   sys.path.insert(0, str(Path.cwd().parent / "bindings"))
                   from bind_ci import stage
                   def shared_build(out, cfg):
