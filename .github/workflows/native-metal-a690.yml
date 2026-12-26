@@ -15,6 +15,7 @@ jobs:
       PYTHONUNBUFFERED: "1"
       CARGO_NET_OFFLINE: "false"
       GK3_OS: 26C62
+      GK3_PIN_SERVICES: "1"
       JOBS: "3"
       RUSTUP_TOOLCHAIN: "1.98.0"
     steps:
@@ -142,6 +143,7 @@ jobs:
                                           : ((op ^ wantQseed) == 0x80000000U || (owned && blend[0]==0)))""")
           p.write_text(t)
           PY
+          python3 ../bindings/pin_services.py
           git diff --stat
           git diff -- board/gaokun3/display/GaokunDpuUbwcRot.h
           make kernel
@@ -156,6 +158,16 @@ jobs:
           folder = package.OUT / (package.OUT / 'candidate').read_text().strip()
           bound = package.service_trust(folder, {'gaokun-wifi':'5','gaokun-osk':'1'})
           assert bound.name == 'Wifi.trustcache'
+          for name, digest in {
+              'gaokun-osk': 'b41dbd6850d5b1f8b3a214304b5d971fc8a7156e541c98846f4c8e5505a165d6',
+              'unixnu-absentd': 'e94b15899b397a1ffa5228d5b0ca46b322d0a062d788e7861afe60ab9efd6021',
+              'unixnu-wpa_supplicant': '021f5d9c529c519aa66d555e27efd32093fda0a0e914474ede3f09729e0f642f',
+              'org.gaokun3.osk.plist': 'c7d77ec64801364fabb9bc2f9be93293cff0583df1a7212484c8c5e7cc5b7897',
+              'gaokun-wpa.conf': 'e9c9e9cbef32ebce39046df848cfeb29ac00e96511b31c422d47763a5312532f',
+              'org.gaokun3.wifi.supplicant.plist': '4278953e5e1a2e1ddb4308870082eb0a52b0adda7f992b61a4ed2749987b85e7',
+          }.items():
+              assert hashlib.sha256((folder / name).read_bytes()).hexdigest() == digest, name
+              print('Verified existing Data service', name, digest)
           report = json.loads((folder / 'kernel.json').read_bytes())
           native = Path(report['native'])
           if native.exists():
