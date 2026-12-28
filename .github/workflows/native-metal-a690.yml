@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI74 Gaokun3 26C62 NVMe post-flush hold
+run-name: CI75 Gaokun3 26C62 one-shot timed sleep
 on: workflow_dispatch
 permissions:
   contents: read
@@ -127,6 +127,10 @@ jobs:
           flush_tree=$(git write-tree)
           test "$flush_tree" = 264c27edde53d1598e6361a382eefc29c2636382
           echo "flush_tree=$flush_tree" >> ../sources.txt
+          git apply --index --whitespace=nowarn ../bindings/ci75-nap.patch
+          nap_tree=$(git write-tree)
+          test "$nap_tree" = 16a66315fe0fd5a1f5efb24194643c5661a4a2f7
+          echo "nap_tree=$nap_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"

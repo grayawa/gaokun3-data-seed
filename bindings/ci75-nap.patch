@@ -1,0 +1,473 @@
+diff --git a/board/gaokun3/native/GaokunBacklightSysctl.c b/board/gaokun3/native/GaokunBacklightSysctl.c
+index 1fb95b7..fcc1413 100644
+--- a/board/gaokun3/native/GaokunBacklightSysctl.c
++++ b/board/gaokun3/native/GaokunBacklightSysctl.c
+@@ -104,6 +104,17 @@ SYSCTL_PROC(_kern, OID_AUTO, gaokun_sleep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG
+ extern int gaokun_drain_read(char *, size_t);
+ extern void gaokun_drain_check(void);
+ extern void gaokun_pause_check(void);
++extern int gaokun_nap_arm(void);
++extern int gaokun_nap_read(char *,size_t);
++static int gaokun_nap_sysctl SYSCTL_HANDLER_ARGS {
++#pragma unused(oidp, arg1, arg2)
++    if (req->newptr || kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
++    char text[256];
++    const int n=gaokun_nap_read(text,sizeof(text));
++    return gaokun_snapshot_out(req,text,sizeof(text),n);
++}
++SYSCTL_PROC(_kern, OID_AUTO, gaokun_nap, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++            NULL, 0, gaokun_nap_sysctl, "A", "One-shot platform sleep trial");
+ extern int gaokun_flush_check(void);
+ extern int gaokun_flush_read(char *, size_t);
+ static int gaokun_flush_sysctl SYSCTL_HANDLER_ARGS {
+@@ -145,12 +156,13 @@ static int gaokun_drain_check_sysctl SYSCTL_HANDLER_ARGS {
+     if (value == 1) gaokun_drain_check();
+     else if (value == 2) gaokun_pause_check();
+     else if (value == 3) return gaokun_flush_check() ? EBUSY : 0;
++    else if (value == 4) return gaokun_nap_arm() ? EBUSY : 0;
+     else return EINVAL;
+     return 0;
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, gaokun_drain_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+             NULL, 0, gaokun_drain_check_sysctl, "I",
+-            "Root: 1 observes quiet, 2 pauses dispatch, 3 requests a 2 ms hold after the next internal flush within 3 s.");
++            "Root: 1 observes quiet, 2 pauses dispatch, 3 requests a 2 ms hold after the next internal flush within 3 s, 4 arms one software sleep on gkn=3.");
+ #endif
+ 
+ extern int gaokun_cadence_read(char *, size_t);
+diff --git a/board/gaokun3/native/GaokunNap.h b/board/gaokun3/native/GaokunNap.h
+new file mode 100644
+index 0000000..9f7dbfa
+--- /dev/null
++++ b/board/gaokun3/native/GaokunNap.h
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++
++// One trial per boot. Pack phase and expiry together so an expired
++// authorization cannot be renewed by an unrelated flush.
++class GaokunNap {
++    uint64_t word;
++    uint32_t dirtyFlag;
++    static constexpr uint64_t mask=15;
++    uint64_t load() const { return __atomic_load_n(&word,__ATOMIC_ACQUIRE); }
++    bool change(uint64_t old,uint64_t next) {
++        return __atomic_compare_exchange_n(&word,&old,next,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
++    }
++    static bool live(uint64_t v,uint64_t now) { return (v>>4)>now; }
++    static uint64_t timed(unsigned s,uint64_t now,uint32_t delta) {
++        return now<(UINT64_MAX>>4)-delta ? ((now+delta)<<4)|s : 0;
++    }
++public:
++    enum Phase : unsigned { Idle, Prepared, Armed, Queued, Waiting, Rejected, Returned, Expired };
++    unsigned phase(uint64_t now) const {
++        const auto v=load();
++        const unsigned p=v&mask;
++        return p>=Prepared && p<=Queued && !live(v,now) ? unsigned(Expired) : p;
++    }
++    bool dirty() const { return __atomic_load_n(&dirtyFlag,__ATOMIC_ACQUIRE)!=0; }
++    // Internal NVMe queue 1 has one worker. The separate journal uses FUA.
++    void writeStarted() {
++        __atomic_store_n(&dirtyFlag,1u,__ATOMIC_RELEASE);
++        const auto old=load();
++        if ((old&mask)==Prepared) (void)change(old,Idle);
++    }
++    void flushed() { __atomic_store_n(&dirtyFlag,0u,__ATOMIC_RELEASE); }
++    bool prepare(uint64_t now) {
++        const auto old=load(), next=timed(Prepared,now,3000000u);
++        return next && !dirty() && (old&mask)<=Prepared && change(old,next);
++    }
++    bool arm(uint64_t now) {
++        const auto old=load(), next=timed(Armed,now,5000000u);
++        return next && !dirty() && (old&mask)==Prepared && live(old,now) && change(old,next);
++    }
++    bool allows(uint64_t now,bool software,bool finalCheck) const {
++        return software && phase(now)==(finalCheck ? Queued : Armed);
++    }
++    bool queue(uint64_t now) {
++        const auto old=load(), next=timed(Queued,now,30000000u);
++        return next && !dirty() && (old&mask)==Armed && live(old,now) && change(old,next);
++    }
++    // All secondary CPUs are quiesced at this point. No polling or storage
++    // calls with IRQs masked. A failed recheck requests an immediate return.
++    bool enter(uint64_t now,bool idle) {
++        const auto old=load();
++        if ((old&mask)!=Queued) return false;
++        const bool ok=idle && !dirty() && live(old,now);
++        return change(old,ok?Waiting:Rejected) && ok;
++    }
++    void finish() { (void)change(Waiting,Returned); }
++};
+diff --git a/board/gaokun3/native/GaokunNvme.cpp b/board/gaokun3/native/GaokunNvme.cpp
+index 5048b1d..b59124f 100644
+--- a/board/gaokun3/native/GaokunNvme.cpp
++++ b/board/gaokun3/native/GaokunNvme.cpp
+@@ -1279,6 +1279,52 @@ bool deferPeriodicLog() {
+ }
+ } // namespace
+ 
++extern "C" int gaokun_pon_request(int);
++extern "C" unsigned gaokun_nap_enabled(void);
++extern "C" int gaokun_nap_arm(void);
++extern "C" int gaokun_nap_policy(int software, int finalCheck);
++extern "C" int gaokun_nap_queue(void);
++extern "C" int gaokun_nap_enter(void);
++extern "C" void gaokun_nap_finish(void);
++extern "C" int gaokun_nap_read(char *,size_t);
++
++static bool gaokun_nap_ready() {
++    const auto &s=armcpu_sleep_stats;
++    return gaokun_nap_enabled() && arm64_platform_sleep_hook &&
++        armcpu_smp_conduit==1 && armcpu_smp_running==7 && armcpu_cpu_init_completed &&
++        !gaokun_pon_request(0) && !s.entries && !s.unarmed && !s.cpu_off_failures && !s.phase &&
++        DrainClock{19200000}.ready() && !gSleepIo.drain.failed();
++}
++
++extern "C" int gaokun_nap_arm(void) {
++    if (!gaokun_nap_ready() || !gSleepIo.drain.idle()) return -1;
++    for (unsigned i=0;i<8;i++) {
++        if (!armcpu_core_timer[i] || armcpu_smp_fail[i] || (i && armcpu_smp_step[i]!=7))
++            return -1;
++    }
++    return gNap.arm(DrainClock{19200000}.us()) ? 0 : -1;
++}
++extern "C" int gaokun_nap_policy(int software,int finalCheck) {
++    return software && gaokun_nap_ready() &&
++        gNap.allows(DrainClock{19200000}.us(),true,finalCheck!=0);
++}
++extern "C" int gaokun_nap_queue(void) {
++    return gaokun_nap_ready() && gSleepIo.drain.idle() && gNap.queue(DrainClock{19200000}.us());
++}
++extern "C" int gaokun_nap_enter(void) {
++    const DrainClock clock{19200000};
++    return gNap.enter(clock.us(),gaokun_nap_ready() && gSleepIo.drain.idle());
++}
++extern "C" void gaokun_nap_finish(void) { gNap.finish(); }
++extern "C" int gaokun_nap_read(char *text,size_t cap) {
++    const auto &s=armcpu_sleep_stats;
++    const int n=snprintf(text,cap,
++        "v=1 enabled=%u state=%u dirty=%u idle=%u intid=%u spurious=%u masked=%u",
++        gaokun_nap_enabled(),gNap.phase(DrainClock{19200000}.us()),unsigned(gNap.dirty()),
++        unsigned(gSleepIo.drain.idle()),s.last_intid,s.spurious,s.masked);
++    return n>0 && size_t(n)<cap ? n+1 : 0;
++}
++
+ static __attribute__((noinline)) bool gaokun_flush_begin() {
+     DrainClock clock{19200000};
+     return gSleepIo.drain.beginFlush(clock);
+@@ -1286,7 +1332,8 @@ static __attribute__((noinline)) bool gaokun_flush_begin() {
+ 
+ static __attribute__((noinline)) void gaokun_flush_end(bool ok) {
+     DrainClock clock{19200000};
+-    gSleepIo.drain.endFlush(clock,ok);
++    if (gSleepIo.drain.endFlush(clock,ok)==GaokunSleepDrain::Quiet && gaokun_nap_ready())
++        (void)gNap.prepare(clock.us());
+ }
+ 
+ extern "C" int gaokun_flush_check(void);
+diff --git a/board/gaokun3/native/GaokunNvmeBlock.h b/board/gaokun3/native/GaokunNvmeBlock.h
+index a957840..2c04ef3 100644
+--- a/board/gaokun3/native/GaokunNvmeBlock.h
++++ b/board/gaokun3/native/GaokunNvmeBlock.h
+@@ -9,6 +9,8 @@
+ 
+ #if GK3_MAIN
+ #include "GaokunSleepIo.h"
++#include "GaokunNap.h"
++static GaokunNap gNap = {};
+ static GaokunSleepIo gSleepIo = {};
+ static void gaokun_pause_dispatch();
+ static bool gaokun_flush_begin();
+@@ -181,6 +183,7 @@ public:
+ #endif
+                 if (!failure) failure = q.flush();
+ #if GK3_MAIN
++                if (internal && !failure) gNap.flushed();
+                 if (probe) gaokun_flush_end(!failure);
+ #endif
+                 IOLockLock(lock);
+@@ -222,6 +225,9 @@ public:
+                         failure = "copy-error";
+                         break;
+                     }
++#if GK3_MAIN
++                    if (internal) gNap.writeStarted();
++#endif
+                     failure = q.write(req->block, n, writeScratch);
+                     if (failure) break;
+                     offset += length;
+diff --git a/board/gaokun3/native/GaokunSleepDrain.h b/board/gaokun3/native/GaokunSleepDrain.h
+index 943db92..e8b3eac 100644
+--- a/board/gaokun3/native/GaokunSleepDrain.h
++++ b/board/gaokun3/native/GaokunSleepDrain.h
+@@ -52,6 +52,7 @@ public:
+         __atomic_fetch_and(&state, ~journal, __ATOMIC_RELEASE);
+     }
+     unsigned blocks() const { return load() & count; }
++    bool idle() const { return load()==0 && !flushTicket(); }
+     bool logging() const { return load() & journal; }
+     bool running() const { return load() & owner; }
+     bool failed() const { return load() & fault; }
+@@ -96,7 +97,7 @@ public:
+     }
+     // Same worker, no queue lock held. Preserve the device's result. Any
+     // arrival, even a journal write that already ended, invalidates valid.
+-    template<class Clock> void endFlush(Clock &clock, bool ok) {
++    template<class Clock> Result endFlush(Clock &clock, bool ok) {
+         Result result=Failed;
+         if (ok) {
+             __atomic_fetch_add(&flushCompleted,1u,__ATOMIC_RELAXED);
+@@ -122,6 +123,7 @@ public:
+         if (last & fault) result=Failed;
+         else if (result==Quiet && last!=(owner|valid|pauseBit|1u)) result=Interrupted;
+         reportFlush(result);
++        return result;
+     }
+ 
+     // Only periodic console/HUD sampling may be deferred. Stream bytes
+diff --git a/board/gaokun3/patches/armcpu/nap.patch b/board/gaokun3/patches/armcpu/nap.patch
+new file mode 100644
+index 0000000..b3a65ac
+--- /dev/null
++++ b/board/gaokun3/patches/armcpu/nap.patch
+@@ -0,0 +1,55 @@
++--- a/ArmCpu.cpp
+++++ b/ArmCpu.cpp
++@@ -112,6 +112,10 @@
++ // as the core takes to leave idle. The rows of armcpu_stats_row measure that time (timer late, in idle).
++ static uint32_t gIdleLatencyNs = 0;
++ // Platform sleep (see the functions above ArmCpu::enableCPUTimeBase).
+++extern "C" int gaokun_nap_enter (void);
+++extern "C" void gaokun_nap_finish (void);
+++extern "C" unsigned gaokun_nap_enabled (void);
+++static bool gGaokunNap;
++ static bool gSleepEnabled = false;                         // platform-sleep=1
++ static bool gSleepHvc = false;                             // the PSCI conduit, from /psci
++ static uint32_t gSleepWakeAfterS = 0;                      // platform-sleep-wake-after=<seconds>; 0 none
++@@ -633,6 +637,14 @@
++     PE_parse_boot_argn ("platform-sleep", &sleep, sizeof (sleep));
++     unsigned wakeAfter = 0;
++     PE_parse_boot_argn ("platform-sleep-wake-after", &wakeAfter, sizeof (wakeAfter));
+++    // Explicit timer-only trial. Leave generic platform-sleep behavior alone.
+++    unsigned nap = 0;
+++    PE_parse_boot_argn ("gkn", &nap, sizeof (nap));
+++    if (nap == 3 && !sleep && !wakeAfter && gCounterHz == 19200000) {
+++      sleep = 1;
+++      wakeAfter = 3;
+++      gGaokunNap = true;
+++    }
++     gSleepWakeAfterS = wakeAfter;
++     if (sleep == 1 && &arm64_platform_sleep_hook && !skipGic && psciConduit (&gSleepHvc)) {
++       gSleepEnabled = true;
++@@ -1282,11 +1294,26 @@
++   st.phase = 5;
++ }
++ 
+++extern "C" unsigned gaokun_nap_enabled (void)
+++{
+++  return gGaokunNap && gSleepEnabled && gSleepWakeAfterS == 3 &&
+++         !gSleepHvc && gCounterHz == 19200000 && gDist && armcpu_gic_ready &&
+++         (armcpu_gic_boot[1] & (1u << kVirtualTimerPpi)) &&
+++         !__atomic_load_n (&gSleepBoard, __ATOMIC_ACQUIRE);
+++}
+++
++ static void armcpuPlatformSleep (boolean_t bootCpu)
++ {
++   if (!bootCpu) { sleepCoreOff (); }
+++  // Secondary CPUs have quiesced. Keep the distributor intact on rejection.
+++  if (gGaokunNap && !gaokun_nap_enter ()) {
+++    armcpu_sleep_stats.unarmed = armcpu_sleep_stats.unarmed + 1;
+++    armcpu_sleep_stats.phase = 5;
+++    return;
+++  }
++   armcpu_sleep_stats.phase = 1;
++   sleepBootWait ();
+++  if (gGaokunNap) { gaokun_nap_finish (); }
++ }
++ 
++ void ArmCpu::enableCPUTimeBase (bool enabled)
+diff --git a/board/gaokun3/patches/xnu/gaokun-nap.patch b/board/gaokun3/patches/xnu/gaokun-nap.patch
+new file mode 100644
+index 0000000..fbe498c
+--- /dev/null
++++ b/board/gaokun3/patches/xnu/gaokun-nap.patch
+@@ -0,0 +1,38 @@
++--- a/iokit/Kernel/IOPMrootDomain.cpp
+++++ b/iokit/Kernel/IOPMrootDomain.cpp
++@@ -565,6 +565,9 @@
++ 
++ static uint32_t         gNoIdleFlag = 0;
++ static uint32_t         gSleepDisabledFlag = 0;
+++extern "C" unsigned gaokun_nap_enabled(void);
+++extern "C" int gaokun_nap_policy(int software, int finalCheck);
+++extern "C" int gaokun_nap_queue(void);
++ static uint32_t         gSwdPanic = 1;
++ static uint32_t         gSwdSleepTimeout = 0;
++ static uint32_t         gSwdWakeTimeout = 0;
++@@ -3026,7 +3029,11 @@
++ {
++ 	/* Called from both gated and non-gated context */
++ 
++-	if (!checkSystemSleepEnabled() || !pmPowerStateQueue) {
+++	if (!checkSystemSleepAllowed(0, sleepReason) || !pmPowerStateQueue) {
+++		return kIOReturnNotPermitted;
+++	}
+++	// Only one explicit software demand can consume a prepared trial.
+++	if (gaokun_nap_enabled() && !gaokun_nap_queue()) {
++ 		return kIOReturnNotPermitted;
++ 	}
++ 
++@@ -7809,7 +7816,11 @@
++ 	// Conditions that prevent idle and demand system sleep.
++ 
++ 	do {
++-		if (gSleepDisabledFlag) {
+++		// Keep the DT default. A timed trial permits software sleep only.
+++		// Idle and clamshell paths have no ticket. All other PM checks still apply.
+++		if (gaokun_nap_enabled() ?
+++		    !gaokun_nap_policy(sleepReason == kIOPMSleepReasonSoftware, options != 0) :
+++		    gSleepDisabledFlag != 0) {
++ 			err = kPMConfigPreventSystemSleep;
++ 			break;
++ 		}
+diff --git a/tests/check_rework.py b/tests/check_rework.py
+index ad11487..964ac04 100644
+--- a/tests/check_rework.py
++++ b/tests/check_rework.py
+@@ -76,7 +76,7 @@ def hosts(work):
+     bluetooth(work)
+     for name in ("gaokun_isa_emu_host", "gaokun_trackpad_host", "gaokun_usb_store_host", "gaokun_usb_media_host",
+                  "dcvs_host", "gaokun_dcvs_host", "gaokun_scan_fence_host", "gaokun_wifi_msi_host",
+-                 "gaokun_wc_frame_host", "gaokun_vm_fastpath_host", "gaokun_sleep_io_host", "gaokun_sleep_drain_host", "gaokun_wake_host", "gaokun_pon_host", "gaokun_nvme_probe_host", "slbounce_host"):
++                 "gaokun_wc_frame_host", "gaokun_vm_fastpath_host", "gaokun_sleep_io_host", "gaokun_sleep_drain_host", "gaokun_nap_host", "gaokun_wake_host", "gaokun_pon_host", "gaokun_nvme_probe_host", "slbounce_host"):
+         c = name == "slbounce_host"
+         source = ROOT / "tests" / (name + (".c" if c else ".cpp"))
+         compiler = ["clang", "-std=c11"] if c else ["clang++", "-std=c++17"]
+diff --git a/tests/gaokun_nap_host.cpp b/tests/gaokun_nap_host.cpp
+new file mode 100644
+index 0000000..d52f247
+--- /dev/null
++++ b/tests/gaokun_nap_host.cpp
+@@ -0,0 +1,85 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "GaokunNap.h"
++#include "GaokunSleepDrain.h"
++#include <atomic>
++#include <cassert>
++#include <cstdio>
++#include <thread>
++
++using N = GaokunNap;
++using D = GaokunSleepDrain;
++
++struct Clock {
++    uint64_t now=100;
++    bool ready() const { return true; }
++    uint64_t us() const { return now; }
++    void wait() { now+=2000; }
++};
++
++static void observed(N &nap,D &d,Clock &c,bool ok) {
++    assert(d.requestFlush(c) && !d.idle());
++    d.acceptBlock();
++    assert(d.beginFlush(c));
++    if (ok) nap.flushed();
++    const auto result=d.endFlush(c,ok);
++    assert(result==(ok ? D::Quiet : D::Failed));
++    if (result==D::Quiet) assert(nap.prepare(c.us()));
++    assert(!d.idle());
++    d.complete(ok);
++}
++
++int main() {
++    Clock c;
++    N n{};
++    D d{};
++    assert(d.idle() && n.phase(0)==N::Idle);
++    assert(!n.arm(1) && !n.queue(2) && !n.enter(3,true));
++    assert(!n.prepare(UINT64_MAX));
++    n.writeStarted();
++    assert(!n.prepare(4));
++    observed(n,d,c,true);
++    assert(d.idle() && !n.dirty() && !n.allows(c.now,true,false));
++    n.writeStarted();
++    n.flushed();
++    assert(!n.arm(c.now));
++    observed(n,d,c,true);
++    assert(n.phase(c.now+2999999)==N::Prepared);
++    assert(n.phase(c.now+3000000)==N::Expired && !n.arm(c.now+3000000));
++    c.now+=3000000;
++    observed(n,d,c,true);
++    assert(n.arm(c.now) && !n.arm(c.now));
++    assert(!n.allows(c.now,false,false) && !n.allows(c.now,true,true));
++    assert(n.allows(c.now+4999999,true,false));
++    assert(!n.queue(c.now+5000000) && !n.prepare(c.now+5000001));
++    N failed{};
++    D broken{};
++    failed.writeStarted();
++    observed(failed,broken,c,false);
++    assert(failed.dirty() && broken.failed() && !broken.idle() && !failed.arm(c.now));
++    for (int scenario=0;scenario<6;++scenario) {
++        N a{};
++        D io{};
++        assert(a.prepare(1) && a.arm(2));
++        a.writeStarted();
++        assert(!a.queue(3));
++        a.flushed();
++        std::atomic<unsigned> accepted{0};
++        auto submit=[&]{ if (a.queue(4)) ++accepted; };
++        std::thread t(submit);
++        submit();
++        t.join();
++        assert(accepted==1 && !a.allows(5,true,false) && !a.allows(5,false,true));
++        assert(a.allows(5,true,true) && !a.allows(30000004,true,true));
++        if (scenario==1 || scenario==5) a.writeStarted();
++        if (scenario==2) io.startLog();
++        if (scenario==3) io.acceptBlock();
++        if (scenario==5) a.flushed();
++        const bool pass=scenario==0 || scenario==5;
++        assert(a.enter(scenario==4?30000004:30000003,io.idle())==pass);
++        assert(!a.enter(30000005,true));
++        a.finish();
++        assert(a.phase(30000006)==(pass?N::Returned:N::Rejected));
++        assert(!a.prepare(30000007) && !a.arm(30000008) && !a.queue(30000009));
++    }
++    puts("PASS timed sleep admission, competing requests, expiry and final I/O check");
++}
+diff --git a/tools/_lib/device.py b/tools/_lib/device.py
+index c3fae94..aeb4800 100644
+--- a/tools/_lib/device.py
++++ b/tools/_lib/device.py
+@@ -315,8 +315,9 @@ def configure():
+                     output.write(f"diff --git a/{path} b/{path}\nnew file mode 100644\n"
+                                  f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n")
+                     output.writelines("+" + line + "\n" for line in lines)
+-            # UniXNU/UniXNU #437, a1b7bf43. Leave the root domain sleep policy intact.
++            # The one-shot trial keeps sleep disabled without an explicit request.
+             f.write("arm64-platform-sleep-hook.patch\n")
++            f.write("gaokun-nap.patch\n")
+             f.write("cpu8.patch\n")
+             f.write("pmap-slice.patch\n")
+             f.write("login-osk.patch\nwifi-service.patch\n")
+diff --git a/tools/_lib/rebuild.py b/tools/_lib/rebuild.py
+index 466e953..b393671 100644
+--- a/tools/_lib/rebuild.py
++++ b/tools/_lib/rebuild.py
+@@ -121,6 +121,8 @@ def armcpu():
+         suffix += "-" + digest(cover)[:12]
+         wake = Z / "patches/armcpu/wake-lines.patch"
+         suffix += "-" + digest(wake)[:12]
++        nap = Z / "patches/armcpu/nap.patch"
++        suffix += "-" + digest(nap)[:12]
+         cpu8 = Z / "patches/armcpu/cpu8.patch"
+         suffix += "-" + digest(cpu8)[:12]
+     if ordered:
+@@ -142,6 +144,7 @@ def armcpu():
+             run("git", "apply", "--no-index", cover, cwd=stage)
+             run("git", "apply", "--no-index", cpu8, cwd=stage)
+             run("git", "apply", "--no-index", wake, cwd=stage)
++            run("git", "apply", "--no-index", nap, cwd=stage)
+         if not dest.exists():
+             stage.rename(dest)
+         else:
