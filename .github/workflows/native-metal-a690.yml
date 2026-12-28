@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI66 Gaokun3 26C62 masked PON latch
+run-name: CI67 Gaokun3 26C62 isolated PON acknowledgement
 on: workflow_dispatch
 permissions:
   contents: read
@@ -95,6 +95,10 @@ jobs:
           pon_tree=$(git write-tree)
           test "$pon_tree" = cca19b27bd37d57e7c5434e7e39572e758cbd6fb
           echo "pon_tree=$pon_tree" >> ../sources.txt
+          git apply --index --whitespace=nowarn ../bindings/ci67-ack.patch
+          ack_tree=$(git write-tree)
+          test "$ack_tree" = 9f647ccba2d50b53a12bfe19b55add9d6d7f36d0
+          echo "ack_tree=$ack_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"

@@ -1,0 +1,145 @@
+diff --git a/board/gaokun3/native/GaokunPonChannel.inc b/board/gaokun3/native/GaokunPonChannel.inc
+index 81bdb30..c0cba8e 100644
+--- a/board/gaokun3/native/GaokunPonChannel.inc
++++ b/board/gaokun3/native/GaokunPonChannel.inc
+@@ -36,8 +36,29 @@ struct PonChannel {
+         const unsigned lines = armcpu_gaokun_wake_lines();
+         return (lines & 0x60fu) == 0x600u;
+     }
++    bool gateClosed() const { return !(regs[0x100/4]&1u); }
++    unsigned pending() const { return regs[0x104/4]&255u; }
+     bool quiet() const {
+-        return parentMasked() && !(regs[0x100/4]&1u) && !(regs[0x104/4]&255u);
++        return parentMasked() && gateClosed() && !pending();
++    }
++    // Linux spmi-pmic-arb v5 qpnpint_irq_ack: PIC first, PMIC second.
++    // Never modify ACC_ENABLE, a sibling IRQ, or a pre-existing pending bit.
++    __attribute__((noinline)) bool ackPower() {
++        using namespace gaokun_spmi;
++        if (!regs || uncertain || !lockEnter()) return false;
++        const uint32_t entry = g_arb.core[kApidMapV5/4+389];
++        bool allowed = (entry & 0x010fff00u) == (0x01000000u | (kPonPpid<<8)) &&
++                       !(g_arb.cnfg[kOwnerV5/4+389]&7u) &&
++                       parentMasked() && gateClosed() && pending() == kPowerBit;
++        if (allowed) {
++            regs[0x108/4] = kPowerBit;
++            __asm__ volatile("dsb sy" ::: "memory");
++        }
++        lockLeave();
++        return allowed;
++    }
++    void settle() const {
++        IODelay(10);
+     }
+     uint64_t time() const {
+         uint64_t t;
+diff --git a/board/gaokun3/native/GaokunPonProbe.h b/board/gaokun3/native/GaokunPonProbe.h
+index 551cd3e..cb403e2 100644
+--- a/board/gaokun3/native/GaokunPonProbe.h
++++ b/board/gaokun3/native/GaokunPonProbe.h
+@@ -4,7 +4,8 @@
+ struct PonProbe {
+     enum : unsigned { Idle, Check, Listen, Armed, Checked, Hit, Expired, Failed };
+     enum : unsigned { Route=1, Parent, Map, Busy, Config, Enable, Verify, Read,
+-                      Disable, Clear, Restore, Unexpected };
++                      Disable, Clear, Restore, Unexpected, AckRejected, LatchRead,
++                      LatchStuck, GateChanged, Sibling, PicStuck };
+     unsigned status = Idle;
+     unsigned ticks = 0;
+     uint64_t started = 0;
+@@ -30,14 +31,35 @@ struct PonProbe {
+             return;
+         }
+         evidence |= 8;
++        // Only an observed new PON latch permits acknowledging the PIC.
+         if (latch & kPowerBit) {
+             evidence |= 4;
++            const unsigned pending = io.pending();
++            if (pending & kPowerBit) {
++                evidence |= 32;
++                if (pending != kPowerBit || !io.ackPower()) {
++                    publish(Failed, pending != kPowerBit ? Sibling : AckRejected, evidence, bus);
++                    return;
++                }
++                evidence |= 64;
++            }
+             const unsigned ack = io.write(0x14);
+             if (ack) { publish(Failed, Clear, evidence, ack); return; }
+         }
+-        if (!io.read(0x18,latch) || (latch & kPowerBit) || !io.quiet()) {
+-            publish(Failed, Restore, evidence, bus);
+-            return;
++        // Allow for deassertion delay, without issuing a second clear.
++        for (unsigned attempt=0; ; ++attempt) {
++            if (!io.read(0x18,latch)) { publish(Failed, LatchRead, evidence, bus); return; }
++            if (!io.parentMasked()) { publish(Failed, Parent, evidence, bus); return; }
++            if (!io.gateClosed()) { publish(Failed, GateChanged, evidence, bus); return; }
++            const unsigned pending = io.pending();
++            if (pending & ~unsigned(kPowerBit)) { publish(Failed, Sibling, evidence, bus); return; }
++            if (!pending && !(latch & kPowerBit)) break;
++            if (attempt >= 3) {
++                publish(Failed, pending ? PicStuck : LatchStuck, evidence, bus);
++                return;
++            }
++            evidence |= 128;
++            io.settle();
+         }
+         evidence |= 16;
+         if (error) publish(Failed, error, evidence, bus);
+diff --git a/tests/gaokun_pon_host.cpp b/tests/gaokun_pon_host.cpp
+index 6962d46..dd26a66 100644
+--- a/tests/gaokun_pon_host.cpp
++++ b/tests/gaokun_pon_host.cpp
+@@ -14,7 +14,20 @@ struct Fake {
+         reg[0x18]=2;
+     }
+     unsigned open() { if (!openError) ++opened; return openError; }
+-    bool quiet() { return !blocked; }
++    unsigned pic=0, acks=0, waits=0;
++    bool deny=false, stuck=false, changed=false, slow=false;
++    bool parentMasked() { return !blocked; }
++    bool gateClosed() { return !changed; }
++    unsigned pending() { return pic; }
++    bool quiet() { return !blocked && gateClosed() && !pic; }
++    void settle() { ++waits; if (slow) pic=0; }
++    bool ackPower() {
++        assert(pic==128 && (reg[0x18]&128) && !(reg[0x15]&128));
++        if (deny || blocked || changed) return false;
++        ++acks;
++        if (!stuck && !slow) pic=0;
++        return true;
++    }
+     void close() { assert(closed < opened); ++closed; }
+     uint64_t time() { return 42; }
+     bool expired(uint64_t t) { assert(t==42); return timeout; }
+@@ -83,5 +96,29 @@ int main() {
+             assert((p.get()>>16)==(i==2?31u:i==3?29u:27u));
+         } else assert(phase==PonProbe::Failed && !p.request(2));
+     }
++    for (unsigned i=0;i<9;i++) {
++        Fake io; PonProbe p; arm(p,io);
++        if (i!=6) io.reg[0x18]|=128;
++        io.pic=i==3 ? 129 : 128;
++        io.deny=i==1; io.stuck=i==2; io.changed=i==4; io.blocked=i==5; io.slow=i==7;
++        if (i==8) io.failWrite=io.writes+2;
++        p.step(io,true);
++        assert(io.closed==2 && io.reg[0x15]==1);
++        const unsigned state=p.get()&255, reason=(p.get()>>8)&255;
++        assert(io.acks==unsigned(i==0 || i==2 || i==7 || i==8));
++        if (i==0 || i==7) {
++            assert(state==PonProbe::Hit && !reason && io.reg[0x18]==2 && !io.pic);
++            assert((p.get()>>16)==(i==0?127u:255u));
++        } else {
++            assert(state==PonProbe::Failed && !p.request(2));
++            if (i==2 || i==6) assert(reason==PonProbe::PicStuck && io.waits==3);
++            else if (i==3) assert(reason==PonProbe::Sibling && io.pic==129);
++            else if (i==8) assert(reason==PonProbe::Clear);
++            else assert(reason==PonProbe::AckRejected);
++        }
++    }
++    { Fake io; PonProbe p; io.pic=128; assert(p.request(1)); p.step(io,false);
++      assert(!io.acks && !io.writes && io.pic==128); }
++    puts("PASS masked PIC ack ordering, races, siblings, timeout, stale and delayed events");
+     puts("PASS PON preflight, W1C bit isolation, failures, press, missed polling and timeout");
+ }
+\ No newline at end of file
