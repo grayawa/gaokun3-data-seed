@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI61 Gaokun3 26C62 passive sleep diagnostics
+run-name: CI62 Gaokun3 26C62 revocable storage quiet check
 on: workflow_dispatch
 permissions:
   contents: read
@@ -75,6 +75,10 @@ jobs:
           sleep_tree=$(git write-tree)
           test "$sleep_tree" = 6b83e54034f3f204cc2fcc4d5e708e7c07d1d762
           echo "sleep_tree=$sleep_tree" >> ../sources.txt
+          git apply --index ../bindings/ci62-drain.patch
+          drain_tree=$(git write-tree)
+          test "$drain_tree" = 47d2d9585d530be299c220e0add348bf61d3f97d
+          echo "drain_tree=$drain_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"
@@ -212,7 +216,7 @@ jobs:
           import subprocess
           symbols = set(line.split()[-1] for line in subprocess.check_output(
               ['xcrun','nm','-U',str(native)], text=True).splitlines() if line.strip())
-          for symbol in ('_gaokun_sleep_read','_arm64_platform_sleep_hook','_armcpu_sleep_stats','_gaokun_rtc_stats','_qbt_transport_init','_native_aks_call_detail','_native_aks_per_user_not_found','_native_aks_soft_screen_lock'):
+          for symbol in ('_gaokun_drain_check','_gaokun_drain_read','_gaokun_sleep_read','_arm64_platform_sleep_hook','_armcpu_sleep_stats','_gaokun_rtc_stats','_qbt_transport_init','_native_aks_call_detail','_native_aks_per_user_not_found','_native_aks_soft_screen_lock'):
               assert symbol in symbols, symbol
               print('Verified kernel symbol', symbol)
           shutil.copyfile(native, folder / 'mach.kernel')

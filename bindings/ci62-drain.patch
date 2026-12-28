@@ -1,0 +1,363 @@
+diff --git a/board/gaokun3/native/GaokunBacklightSysctl.c b/board/gaokun3/native/GaokunBacklightSysctl.c
+index 2d481a9..b5e2a64 100644
+--- a/board/gaokun3/native/GaokunBacklightSysctl.c
++++ b/board/gaokun3/native/GaokunBacklightSysctl.c
+@@ -75,6 +75,32 @@ static int gaokun_sleep_sysctl SYSCTL_HANDLER_ARGS {
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, gaokun_sleep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+             NULL, 0, gaokun_sleep_sysctl, "A", "Gaokun3 passive CPU and block request snapshot");
++
++extern int gaokun_drain_read(char *, size_t);
++extern void gaokun_drain_check(void);
++static int gaokun_drain_sysctl SYSCTL_HANDLER_ARGS {
++#pragma unused(oidp, arg1, arg2)
++    if (req->newptr) return EPERM;
++    char text[320];
++    int n = gaokun_drain_read(text, sizeof(text));
++    return gaokun_snapshot_out(req, text, sizeof(text), n);
++}
++SYSCTL_PROC(_kern, OID_AUTO, gaokun_drain, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++            NULL, 0, gaokun_drain_sysctl, "A", "Block and journal quiet-window counters");
++
++static int gaokun_drain_check_sysctl SYSCTL_HANDLER_ARGS {
++#pragma unused(oidp, arg1, arg2)
++    int value = 0, changed = 0;
++    const int error = sysctl_io_number(req, value, sizeof value, &value, &changed);
++    if (error || !changed) return error;
++    if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
++    if (value != 1) return EINVAL;
++    gaokun_drain_check();
++    return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, gaokun_drain_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++            NULL, 0, gaokun_drain_check_sysctl, "I",
++            "Write 1 as root for one abortable quiet check. Read kern.gaokun_drain for results.");
+ #endif
+ 
+ extern int gaokun_cadence_read(char *, size_t);
+diff --git a/board/gaokun3/native/GaokunNvme.cpp b/board/gaokun3/native/GaokunNvme.cpp
+index 0a43632..6b70f97 100644
+--- a/board/gaokun3/native/GaokunNvme.cpp
++++ b/board/gaokun3/native/GaokunNvme.cpp
+@@ -231,7 +231,12 @@ void setLogState(const char *state) {
+ bool beginLog() {
+     if (!__atomic_load_n(&logging, __ATOMIC_ACQUIRE) ||
+         __atomic_test_and_set(&recording, __ATOMIC_ACQUIRE)) return false;
+-    if (__atomic_load_n(&logging, __ATOMIC_ACQUIRE)) return true;
++    if (__atomic_load_n(&logging, __ATOMIC_ACQUIRE)) {
++#if GK3_MAIN
++        gSleepIo.drain.startLog();
++#endif
++        return true;
++    }
+     __atomic_clear(&recording, __ATOMIC_RELEASE);
+     return false;
+ }
+@@ -242,6 +247,9 @@ void endLog(bool ok) {
+         setLogState("io-error");
+     }
+     __atomic_store_n(&committed, journal.submitted, __ATOMIC_RELEASE);
++#if GK3_MAIN
++    gSleepIo.drain.endLog(ok);
++#endif
+     __atomic_clear(&recording, __ATOMIC_RELEASE);
+ }
+ 
+@@ -1236,6 +1244,47 @@ extern "C" uint32_t gaokun_wifi_smmu_status(uint32_t *outEvtProd, uint32_t befor
+ }
+ #endif
+ 
++#if GK3_MAIN
++namespace {
++struct DrainClock {
++    uint64_t hz;
++    bool ready() const {
++        return hz == 19200000 &&
++               __atomic_load_n(&internalPublished, __ATOMIC_ACQUIRE) &&
++               __atomic_load_n(&gk_storage_verified, __ATOMIC_ACQUIRE) &&
++               __atomic_load_n(&logging, __ATOMIC_ACQUIRE);
++    }
++    uint64_t us() const {
++        uint64_t ticks;
++        __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(ticks) :: "memory");
++        return (ticks / hz) * 1000000u + ((ticks % hz) * 1000000u) / hz;
++    }
++    void wait() const { IOSleep(2); }
++};
++} // namespace
++
++extern "C" void gaokun_drain_check(void);
++extern "C" void gaokun_drain_check(void) {
++    DrainClock clock = {};
++    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(clock.hz));
++    (void)gSleepIo.drain.probe(clock);
++}
++
++extern "C" int gaokun_drain_read(char *, size_t);
++extern "C" int gaokun_drain_read(char *text, size_t cap) {
++    using D = GaokunSleepDrain;
++    const auto &d = gSleepIo.drain;
++    const int n = snprintf(text, cap,
++        "v=1 block=%u journal=%u enabled=%u commits=%u running=%u fault=%u "
++        "quiet=%u interrupted=%u timeout=%u failed=%u busy=%u offline=%u",
++        d.blocks(), unsigned(d.logging()), unsigned(__atomic_load_n(&logging, __ATOMIC_ACQUIRE)),
++        __atomic_load_n(&committed, __ATOMIC_ACQUIRE), unsigned(d.running()), unsigned(d.failed()),
++        d.total(D::Quiet), d.total(D::Interrupted), d.total(D::Timeout), d.total(D::Failed),
++        d.total(D::Busy), d.total(D::Offline));
++    return n > 0 && size_t(n) < cap ? n+1 : 0;
++}
++#endif
++
+ const GaokunNvme::Report &GaokunNvmeBlock::reportSnapshot() const {
+     return report;
+ }
+diff --git a/board/gaokun3/native/GaokunSleepDrain.h b/board/gaokun3/native/GaokunSleepDrain.h
+new file mode 100644
+index 0000000..b43cbe5
+--- /dev/null
++++ b/board/gaokun3/native/GaokunSleepDrain.h
+@@ -0,0 +1,91 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++
++// A revocable software reservation, NOT a DMA or power-off fence. One word
++// orders both producers against the observer. An arrival invalidates even a
++// nearly finished probe before it publishes work. Neither producer waits.
++// A single logger is serialized by recording. The low 28 bits count block
++// requests, including those waiting for their completion callback to return.
++class GaokunSleepDrain {
++    static constexpr uint32_t owner = 1u << 31, valid = 1u << 30;
++    static constexpr uint32_t fault = 1u << 29, journal = 1u << 28;
++    static constexpr uint32_t count = journal - 1;
++    uint32_t state;
++    uint32_t totals[6];
++
++    void enter(bool log) {
++        uint32_t old = load();
++        for (;;) {
++            // A saturation or double acquisition invalidates this boot's
++            // diagnostics permanently. Continue the original I/O path.
++            uint32_t next = old & ~valid;
++            if (log) next |= (old & journal) ? fault : journal;
++            else if ((old & count) == count) next |= fault;
++            else ++next;
++            if (__atomic_compare_exchange_n(&state, &old, next, false,
++                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
++        }
++    }
++    uint32_t load() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE); }
++
++public:
++    enum Result : unsigned { Quiet, Interrupted, Timeout, Failed, Busy, Offline };
++    void enqueue() { enter(false); }
++    void complete(bool ok) {
++        if (!ok) __atomic_fetch_or(&state, fault, __ATOMIC_RELEASE);
++        __atomic_fetch_sub(&state, 1u, __ATOMIC_RELEASE);
++    }
++    void startLog() { enter(true); }
++    void endLog(bool ok) {
++        if (!ok) __atomic_fetch_or(&state, fault, __ATOMIC_RELEASE);
++        __atomic_fetch_and(&state, ~journal, __ATOMIC_RELEASE);
++    }
++    unsigned blocks() const { return load() & count; }
++    bool logging() const { return load() & journal; }
++    bool running() const { return load() & owner; }
++    bool failed() const { return load() & fault; }
++    unsigned total(Result r) const { return __atomic_load_n(&totals[r], __ATOMIC_RELAXED); }
++
++    // Thread context only. The caller holds no storage or logging locks.
++    // Wait up to 20 ms for outstanding work and require >=1 ms of quiet.
++    // Deadline bounds the accepted result, even if the caller is preempted.
++    template<class Clock> Result probe(Clock &clock) {
++        auto report = [this](Result result) {
++            __atomic_fetch_add(&totals[result], 1u, __ATOMIC_RELAXED);
++            return result;
++        };
++        uint32_t old = load();
++        if (old & owner) return report(Busy);
++        if (old & fault) return report(Failed);
++        if (!clock.ready()) return report(Offline);
++        if (!__atomic_compare_exchange_n(&state, &old, old | owner | valid, false,
++                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++            return report(Busy);
++        const auto start = clock.us();
++        Result result = Timeout;
++        for (unsigned i = 0; i < 21; ++i) {
++            const uint32_t current = load();
++            if (current & fault) { result = Failed; break; }
++            if (!(current & valid)) { result = Interrupted; break; }
++            if (!clock.ready()) { result = Offline; break; }
++            const auto now = clock.us();
++            if (now - start >= 20000) break;
++            if (current == (owner | valid)) {
++                clock.wait();
++                const auto end = clock.us();
++                if (end - start > 20000 || end - now < 1000) break;
++                if (!clock.ready()) { result = Offline; break; }
++                uint32_t expected = owner | valid;
++                if (__atomic_compare_exchange_n(&state, &expected, 0u, false,
++                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++                    return report(Quiet);
++                result = (expected & fault) ? Failed : Interrupted;
++                break;
++            }
++            clock.wait();
++        }
++        __atomic_fetch_and(&state, ~(owner | valid), __ATOMIC_RELEASE);
++        return report(result);
++    }
++};
+diff --git a/board/gaokun3/native/GaokunSleepIo.h b/board/gaokun3/native/GaokunSleepIo.h
+index f19cbf6..5221b86 100644
+--- a/board/gaokun3/native/GaokunSleepIo.h
++++ b/board/gaokun3/native/GaokunSleepIo.h
+@@ -1,13 +1,18 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #pragma once
+ #include <stdint.h>
++#include "GaokunSleepDrain.h"
+ 
+ // Observation only. Multiple enqueuers, one consumer per block device.
+ // Outstanding covers dequeue, I/O and the asynchronous completion callback.
+ // Sampling these fields does not block new requests or prove DMA quiescence.
+ struct GaokunSleepIo {
+     uint32_t outstanding, active[3], completed, failed;
+-    void accept() { __atomic_fetch_add(&outstanding, 1u, __ATOMIC_RELAXED); }
++    GaokunSleepDrain drain;
++    void accept() {
++        drain.enqueue();
++        __atomic_fetch_add(&outstanding, 1u, __ATOMIC_RELAXED);
++    }
+     void begin(unsigned op) {
+         __atomic_fetch_add(&active[op-1], 1u, __ATOMIC_RELAXED);
+     }
+@@ -16,6 +21,7 @@ struct GaokunSleepIo {
+         if (!ok) __atomic_fetch_add(&failed, 1u, __ATOMIC_RELAXED);
+         __atomic_fetch_add(&completed, 1u, __ATOMIC_RELAXED);
+         __atomic_fetch_sub(&outstanding, 1u, __ATOMIC_RELAXED);
++        drain.complete(ok);
+     }
+     static unsigned get(const uint32_t &v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); }
+ };
+diff --git a/tests/check_rework.py b/tests/check_rework.py
+index 40a6632..ba3e8dc 100644
+--- a/tests/check_rework.py
++++ b/tests/check_rework.py
+@@ -76,7 +76,7 @@ def hosts(work):
+     bluetooth(work)
+     for name in ("gaokun_isa_emu_host", "gaokun_trackpad_host", "gaokun_usb_store_host", "gaokun_usb_media_host",
+                  "dcvs_host", "gaokun_dcvs_host", "gaokun_scan_fence_host", "gaokun_wifi_msi_host",
+-                 "gaokun_wc_frame_host", "gaokun_vm_fastpath_host", "gaokun_sleep_io_host", "gaokun_nvme_probe_host", "slbounce_host"):
++                 "gaokun_wc_frame_host", "gaokun_vm_fastpath_host", "gaokun_sleep_io_host", "gaokun_sleep_drain_host", "gaokun_nvme_probe_host", "slbounce_host"):
+         c = name == "slbounce_host"
+         source = ROOT / "tests" / (name + (".c" if c else ".cpp"))
+         compiler = ["clang", "-std=c11"] if c else ["clang++", "-std=c++17"]
+diff --git a/tests/gaokun_sleep_drain_host.cpp b/tests/gaokun_sleep_drain_host.cpp
+new file mode 100644
+index 0000000..1955ed7
+--- /dev/null
++++ b/tests/gaokun_sleep_drain_host.cpp
+@@ -0,0 +1,102 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "GaokunSleepIo.h"
++#include <atomic>
++#include <cassert>
++#include <cstdio>
++#include <thread>
++#include <initializer_list>
++
++using D = GaokunSleepDrain;
++
++template<class Callback> struct Clock {
++    Callback callback;
++    uint64_t now = 0;
++    bool online = true;
++    bool ready() const { return online; }
++    uint64_t us() const { return now; }
++    void wait() { now += 2000; callback(*this); }
++};
++
++template<class Callback> static D::Result run(D &gate, Callback callback) {
++    Clock<Callback> c{callback};
++    const auto result = gate.probe(c);
++    assert(!gate.running());
++    return result;
++}
++
++int main() {
++    GaokunSleepIo io = {};
++    auto &gate = io.drain;
++    const auto noop = [](auto &) {};
++    assert(run(gate, noop) == D::Quiet);
++    assert(run(gate, [&](auto &clock) {
++        assert(gate.running());
++        assert(gate.probe(clock) == D::Busy);
++        assert(gate.running());
++    }) == D::Quiet);
++    assert(gate.total(D::Busy) == 1);
++    io.accept();
++    io.begin(2);
++    gate.startLog();
++    assert(run(gate, [&](auto &clock) {
++        if (clock.now == 2000) io.finish(2, true);
++        if (clock.now == 4000) gate.endLog(true);
++    }) == D::Quiet);
++    assert(!gate.blocks() && !gate.logging());
++    // A full submission and completion between reads must revoke the probe.
++    for (unsigned op = 1; op <= 3; ++op) {
++        assert(run(gate, [&](auto &) {
++            io.accept(); io.begin(op); io.finish(op, true);
++        }) == D::Interrupted);
++    }
++    assert(run(gate, [&](auto &) {
++        gate.startLog(); gate.endLog(true);
++    }) == D::Interrupted);
++    assert(gate.total(D::Interrupted) == 4);
++    io.accept();
++    assert(run(gate, noop) == D::Timeout);
++    assert(gate.blocks() == 1);
++    io.begin(3); io.finish(3, true);
++    gate.startLog();
++    assert(run(gate, noop) == D::Timeout);
++    assert(gate.logging());
++    gate.endLog(true);
++    assert(run(gate, [](auto &c) { c.now = 25000; }) == D::Timeout);
++    assert(run(gate, [](auto &c) { c.now = 0; }) == D::Timeout);
++    assert(run(gate, [](auto &c) { c.online = false; }) == D::Offline);
++    assert(run(gate, noop) == D::Quiet);
++    assert(gate.total(D::Timeout) == 4 && gate.total(D::Quiet) == 4);
++    for (bool log : {false, true}) {
++        D bad = {};
++        if (log) bad.startLog(); else bad.enqueue();
++        assert(run(bad, [&](auto &) {
++            if (log) bad.endLog(false); else bad.complete(false);
++        }) == D::Failed);
++        assert(bad.failed() && run(bad, noop) == D::Failed);
++        bad.enqueue(); bad.complete(true);
++        assert(!bad.blocks() && !bad.logging());
++    }
++
++    // Force a different thread to complete a whole operation inside each
++    // reservation. Never rely on scheduler timing to make the race visible.
++    std::atomic<unsigned> request{0}, ack{0};
++    const unsigned rounds = 20000;
++    std::thread producer([&] {
++        for (unsigned i=1; i<=rounds; ++i) {
++            while (request.load() != i) std::this_thread::yield();
++            if (i & 1) { gate.startLog(); gate.endLog(true); }
++            else { io.accept(); io.begin(1); io.finish(1, true); }
++            ack.store(i);
++        }
++    });
++    for (unsigned i=1; i<=rounds; ++i) {
++        assert(run(gate, [&](auto &) {
++            request.store(i);
++            while (ack.load() != i) std::this_thread::yield();
++        }) == D::Interrupted);
++    }
++    producer.join();
++    assert(!gate.blocks() && !gate.logging() && !gate.failed());
++    assert(run(gate, noop) == D::Quiet);
++    puts("PASS block + journal drain, timeout, failure, recovery and 20000 interleavings");
++}
