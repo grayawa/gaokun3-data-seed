@@ -1,0 +1,360 @@
+diff --git a/board/gaokun3/native/GaokunBacklightSysctl.c b/board/gaokun3/native/GaokunBacklightSysctl.c
+index ebf21ae..e011872 100644
+--- a/board/gaokun3/native/GaokunBacklightSysctl.c
++++ b/board/gaokun3/native/GaokunBacklightSysctl.c
+@@ -73,11 +73,11 @@ static int gaokun_pon_sysctl SYSCTL_HANDLER_ARGS {
+     int value = gaokun_pon_request(0), changed = 0;
+     int rc = sysctl_io_number(req, value, sizeof value, &value, &changed);
+     if (rc || !changed) return rc;
+-    if (value != 1 && value != 2) return EINVAL;
++    if (value < 1 || value > 3) return EINVAL;
+     return gaokun_pon_request(value) ? EBUSY : 0;
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, gaokun_pon, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+-            NULL, 0, gaokun_pon_sysctl, "I", "PON bit 7 check (1), then one awake observation (2)");
++            NULL, 0, gaokun_pon_sysctl, "I", "PON bit 7 check (1), awake observation (2), or masked parent probe (3)");
+ 
+ extern int gaokun_wake_read(char *, size_t);
+ static int gaokun_wake_sysctl SYSCTL_HANDLER_ARGS {
+diff --git a/board/gaokun3/native/GaokunPonChannel.inc b/board/gaokun3/native/GaokunPonChannel.inc
+index 7553bc7..4afc72d 100644
+--- a/board/gaokun3/native/GaokunPonChannel.inc
++++ b/board/gaokun3/native/GaokunPonChannel.inc
+@@ -28,6 +28,7 @@ struct PonChannel {
+         regs = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+         if (!regs) { close(); return PonProbe::Map; }
+         for (unsigned i=0;i<3;++i) __atomic_store_n(&gAccSamples[i],0u,__ATOMIC_RELEASE);
++        __atomic_store_n(&gGateResult,0u,__ATOMIC_RELEASE);
+         auto *pdc = mapMmio(0x0b220000ULL,0x4000);
+         if (!pdc) { close(); return PonProbe::Map; }
+         auto *base = reinterpret_cast<volatile const uint32_t *>(pdc->getVirtualAddress());
+@@ -53,13 +54,43 @@ struct PonChannel {
+         const unsigned lines = armcpu_gaokun_wake_lines();
+         return (lines & 0x60fu) == 0x600u;
+     }
++    // GIC distributor remains masked. No pending state is cleared there.
++    unsigned parentState() const {
++        const unsigned lines=armcpu_gaokun_wake_lines();
++        return (lines&0x1600u)==0x600u ? lines&15u : 16u;
++    }
++    unsigned gateRead() const { return regs[0x100/4]; }
++    bool parentReady() const {
++        return !parentState() && !gateRead() &&
++            __atomic_load_n(&gPdcVersion,__ATOMIC_ACQUIRE)==0x020400u &&
++            __atomic_load_n(&gPdcType,__ATOMIC_ACQUIRE)==4 &&
++            __atomic_load_n(&gAccSamples[0],__ATOMIC_ACQUIRE)==1;
++    }
++    bool gateReady() const {
++        using namespace gaokun_spmi;
++        const uint32_t entry = g_arb.core[kApidMapV5/4+389];
++        return (entry & 0x010fff00u)==(0x01000000u | (kPonPpid<<8)) &&
++               !(g_arb.cnfg[kOwnerV5/4+389]&7u) &&
++               owner[389/32]==(1u<<(389%32)) && pending()==kPowerBit && parentReady();
++    }
++    void gateWrite(unsigned v) {
++        regs[0x100/4]=v;
++        __asm__ volatile("dsb sy" ::: "memory");
++    }
++    __attribute__((noinline)) void sampleGate() {
++        using namespace gaokun_spmi;
++        if (!regs || !owner || uncertain || !lockEnter()) return;
++        const unsigned result=ponGateSample(*this);
++        lockLeave();
++        __atomic_store_n(&gGateResult,result,__ATOMIC_RELEASE);
++    }
+     bool gateClosed() const { return !(regs[0x100/4]&1u); }
+     unsigned pending() const { return regs[0x104/4]&255u; }
+     bool quiet() const {
+         return parentMasked() && gateClosed() && !pending();
+     }
+     // Linux spmi-pmic-arb v5 qpnpint_irq_ack: PIC first, PMIC second.
+-    // Never modify ACC_ENABLE, a sibling IRQ, or a pre-existing pending bit.
++    // Acknowledge only with ACC_ENABLE closed and an isolated new event.
+     __attribute__((noinline)) bool ackPower() {
+         using namespace gaokun_spmi;
+         if (!regs || !owner || uncertain) return false;
+diff --git a/board/gaokun3/native/GaokunPonProbe.h b/board/gaokun3/native/GaokunPonProbe.h
+index 3da3b47..81d1966 100644
+--- a/board/gaokun3/native/GaokunPonProbe.h
++++ b/board/gaokun3/native/GaokunPonProbe.h
+@@ -1,12 +1,37 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Awake-only PMK8280 PON test. The existing button thread owns this state.
+-// The PIC gate stays shut. No polarity, reset, power or GIC changes.
++// Mode 3 alone permits a temporary PIC gate test. No PDC or GIC writes.
++// Gate results: attempted, open, parent pending, closed, idle, unsafe.
++template<class IO> static unsigned ponGateSample(IO &io) {
++    if (!io.gateReady()) return 0;
++    unsigned flags=1;
++    io.gateWrite(1);
++    if (io.gateRead()==1) {
++        flags|=2;
++        for (unsigned i=0;i<4;i++) {
++            unsigned parent=io.parentState();
++            if (parent & ~2u) { flags|=32; break; }
++            if (parent==2) { flags|=4; break; }
++            if (i!=3) io.settle();
++        }
++    }
++    io.gateWrite(0);
++    if (io.gateRead()==0) flags|=8;
++    for (unsigned i=0;i<4;i++) {
++        unsigned parent=io.parentState();
++        if (!parent) { flags|=16; break; }
++        if (parent & ~2u) { flags|=32; break; }
++        if (i!=3) io.settle();
++    }
++    return flags;
++}
+ struct PonProbe {
+-    enum : unsigned { Idle, Check, Listen, Armed, Checked, Hit, Expired, Failed };
++    enum : unsigned { Idle, Check, Listen, Armed, Checked, Hit, Expired, Failed, GateListen };
+     enum : unsigned { Route=1, Parent, Map, Busy, Config, Enable, Verify, Read,
+                       Disable, Clear, Restore, Unexpected, AckRejected, LatchRead,
+                       LatchStuck, GateChanged, Sibling, PicStuck };
+     unsigned status = Idle;
++    bool gateTest = false;
+     unsigned ticks = 0;
+     uint64_t started = 0;
+ 
+@@ -17,6 +42,11 @@ struct PonProbe {
+     }
+     bool request(unsigned mode) {
+         unsigned old = get();
++        if (mode==3) {
++            if (old != (Checked | (25u<<16))) return false;
++            return __atomic_compare_exchange_n(&status,&old,unsigned(GateListen),false,
++                                                __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
++        }
+         if (!((mode == Check && (old == Idle ||
+               // Require a fresh preflight for each complete, acknowledged event.
+               (old & ~(128u<<16)) == (Hit | (127u<<16)))) ||
+@@ -37,6 +67,11 @@ struct PonProbe {
+             return;
+         }
+         evidence |= 8;
++        // Already masked at the PMIC. Only pulse on a fresh, isolated
++        // debounced press with no enabled siblings. Cleanup still runs.
++        if (gateTest && witnessed && (evidence & 2u) && !en &&
++            !(latch & ~unsigned(kPowerBit)) && io.pending()==kPowerBit)
++            io.sampleGate();
+         // The pre-mask observation alone never authorizes either clear.
+         // If the latch vanished, require the same isolated IRQ after masking.
+         if ((latch & kPowerBit) || witnessed) {
+@@ -78,7 +113,8 @@ struct PonProbe {
+     }
+     template<class IO> void step(IO &io, bool down) {
+         const unsigned state = get() & 255;
+-        if (state == Check || state == Listen) {
++        if (state == Check || state == Listen || state == GateListen) {
++            gateTest = state == GateListen;
+             unsigned reason = io.open();
+             if (reason) { publish(Failed, reason, 0, 0); return; }
+             uint8_t rt,type,hi,lo,en,latch;
+@@ -87,6 +123,8 @@ struct PonProbe {
+                 publish(Failed, Read, 0, 0);
+             } else if (down || ((rt | en | latch) & kPowerBit) || !io.quiet()) {
+                 publish(Failed, Busy, 0, 0);
++            } else if (gateTest && (en || latch || !io.parentReady())) {
++                publish(Failed, Parent, 0, 0);
+             } else if (!(type & hi & kPowerBit) || (lo & kPowerBit)) {
+                 publish(Failed, Config, 0, 0);
+             } else {
+diff --git a/board/gaokun3/native/GaokunWake.inc b/board/gaokun3/native/GaokunWake.inc
+index fb36a38..8906f13 100644
+--- a/board/gaokun3/native/GaokunWake.inc
++++ b/board/gaokun3/native/GaokunWake.inc
+@@ -4,13 +4,14 @@
+ static int gWakeOwner = -1;
+ // PDC pin 1 and the EE0 owner status group containing APID 389.
+ // Linux qcom-pdc.c and spmi-pmic-arb.c (SC8280XP v5).
+-static uint32_t gPdcVersion, gAccSamples[3];
++static uint32_t gPdcVersion, gAccSamples[3], gGateResult;
+ static int gPdcType=-1, gPdcEnabled=-1;
+ static __attribute__((noinline)) void inspectPdc(volatile const uint32_t *base) {
+     const uint32_t v=base[0x1000/4];
+     int type=-1, enabled=-1;
+     // Avoid reading a bank on a layout we do not recognize.
+-    if (v>=0x020700 && v<0x040000) {
++    // Linux uses the enable bank below 3.2. Include the observed 2.4.0.
++    if (v==0x020400 || (v>=0x020700 && v<0x040000)) {
+         const uint32_t cfg=base[0x114/4];
+         type=int(cfg&7u);
+         enabled=int(v>=0x030200 ? ((cfg>>3)&1u) : ((base[0x10/4]>>1)&1u));
+@@ -100,7 +101,7 @@ static void recordWake(unsigned slot) {
+             if (v & kPowerBit) bits |= 1u << i;
+         }
+     }
+-    bits |= armcpu_gaokun_wake_lines() << 12;
++    bits |= (armcpu_gaokun_wake_lines() & 4095u) << 12;
+     __atomic_store_n(&gWakeSamples[slot], bits | (1u << 31), __ATOMIC_RELEASE);
+     if (slot == 1) __atomic_fetch_add(&gWakeDown, 1u, __ATOMIC_RELEASE);
+     if (slot == 2) __atomic_fetch_add(&gWakeUp, 1u, __ATOMIC_RELEASE);
+@@ -109,14 +110,16 @@ static void recordWake(unsigned slot) {
+ static int wakeRead(char *s, size_t n) {
+     const uint32_t boot = __atomic_load_n(&gWakeSamples[0], __ATOMIC_ACQUIRE);
+     if (!boot) return 0;
++    const uint32_t lines = armcpu_gaokun_wake_lines();
+     const int len = snprintf(s,n,
+         "v=2 apid=%d owner=%d down=%u up=%u errors=%u boot=%u press=%u release=%u gic=%u"
+         " matches=%u local=%u flags=%u rx=%d ee=%d access=%d pending=%d"
+-        " pdc=%u type=%d enabled=%d acc0=%u acc1=%u acc2=%u",
++        " pdc=%u type=%d enabled=%d acc0=%u acc1=%u acc2=%u"
++        " edge=%u group=%u bootcpu=%u prio=%u gate=%u",
+         g_ponApid, gWakeOwner, __atomic_load_n(&gWakeDown, __ATOMIC_ACQUIRE),
+         __atomic_load_n(&gWakeUp, __ATOMIC_ACQUIRE), __atomic_load_n(&gWakeErrors, __ATOMIC_ACQUIRE),
+         boot, __atomic_load_n(&gWakeSamples[1], __ATOMIC_ACQUIRE),
+-        __atomic_load_n(&gWakeSamples[2], __ATOMIC_ACQUIRE), armcpu_gaokun_wake_lines(),
++        __atomic_load_n(&gWakeSamples[2], __ATOMIC_ACQUIRE), lines & 4095u,
+         gPonRoute.matches, gPonRoute.local, gPonRoute.flagged, gPonRoute.receiver,
+         gPonRoute.ee, gPonRoute.access, gPonRoute.pending,
+         __atomic_load_n(&gPdcVersion,__ATOMIC_ACQUIRE),
+@@ -124,6 +127,8 @@ static int wakeRead(char *s, size_t n) {
+         __atomic_load_n(&gPdcEnabled,__ATOMIC_ACQUIRE),
+         __atomic_load_n(&gAccSamples[0],__ATOMIC_ACQUIRE),
+         __atomic_load_n(&gAccSamples[1],__ATOMIC_ACQUIRE),
+-        __atomic_load_n(&gAccSamples[2],__ATOMIC_ACQUIRE));
++        __atomic_load_n(&gAccSamples[2],__ATOMIC_ACQUIRE),
++        (lines>>12)&1u, (lines>>13)&1u, (lines>>14)&1u, (lines>>16)&255u,
++        __atomic_load_n(&gGateResult,__ATOMIC_ACQUIRE));
+     return len > 0 && size_t(len) < n ? len+1 : 0;
+ }
+diff --git a/board/gaokun3/patches/armcpu/wake-lines.patch b/board/gaokun3/patches/armcpu/wake-lines.patch
+index 8438dad..eaa535f 100644
+--- a/board/gaokun3/patches/armcpu/wake-lines.patch
++++ b/board/gaokun3/patches/armcpu/wake-lines.patch
+@@ -1,6 +1,6 @@
+ --- a/ArmCpu.cpp
+ +++ b/ArmCpu.cpp
+-@@ -1102,6 +1102,29 @@
++@@ -1102,6 +1102,36 @@
+    if (!gSleepEnabled) { return KERN_NOT_SUPPORTED; }
+    __atomic_store_n (&gSleepBoard, board, __ATOMIC_RELEASE);
+    return 0;
+@@ -26,6 +26,13 @@
+ +    if (__atomic_load_n (&gSpiRoutes[id], __ATOMIC_ACQUIRE)) flags |= 8u;
+ +    info |= flags << (4u * i);
+ +  }
+++  // SPI 513, returned separately from the low 12 event bits.
+++  if (lines > 513) {
+++    if (read32 (gDist, 0xc80) & 8u) info |= 1u << 12; // ICFGR32
+++    if (read32 (gDist, 0xc0) & 2u) info |= 1u << 13; // IGROUPR16
+++    if (read64 (gDist, 0x7008) == gBootAffinity) info |= 1u << 14;
+++    info |= static_cast<uint32_t> (read8 (gDist, 0x601)) << 16;
+++  }
+ +  return info;
+  }
+  
+diff --git a/tests/gaokun_pon_host.cpp b/tests/gaokun_pon_host.cpp
+index 7c4e8cc..deffb13 100644
+--- a/tests/gaokun_pon_host.cpp
++++ b/tests/gaokun_pon_host.cpp
+@@ -5,7 +5,24 @@
+ #include <cstdio>
+ static constexpr uint8_t kPowerBit = 128;
+ #include "GaokunPonProbe.h"
++struct Gate {
++    bool ready=true, refuse=false, stuck=false;
++    unsigned reads=0, writes=0, bit=0, high=2, low=0, waits=0;
++    bool gateReady(){return ready;}
++    void gateWrite(unsigned v) {
++        assert((writes==0 && v==1) || (writes==1 && !v));
++        ++writes;
++        bit=v ? !refuse : stuck;
++    }
++    unsigned gateRead(){ ++reads; return bit; }
++    unsigned parentState(){ return writes==1 ? high : low; }
++    void settle(){ ++waits; }
++};
+ struct Fake {
++    bool route=true;
++    unsigned pulses=0;
++    bool parentReady(){return route;}
++    void sampleGate(){assert(pic==128 && reg[0x15]==0); ++pulses;}
+     uint8_t reg[32] = {};
+     unsigned openError=0, opened=0, closed=0, writes=0, reads=0, failRead=0, failWrite=0;
+     bool blocked=false, ignore=false, timeout=false;
+@@ -62,6 +79,39 @@ static void arm(PonProbe &p,Fake &io) {
+     assert((p.get()&255)==PonProbe::Armed && io.reg[0x15]==129);
+ }
+ int main() {
++    for (unsigned i=0;i<8;i++) {
++        Gate io;
++        io.ready=i!=1; io.refuse=i==2; io.stuck=i==3;
++        if (i==4) io.high=0;
++        if (i==5) io.high=1;
++        if (i==6) io.low=2;
++        if (i==7) io.low=4;
++        const unsigned expect[]={31,0,25,23,27,59,15,47};
++        assert(ponGateSample(io)==expect[i]);
++        assert(io.writes==(i==1?0u:2u) && io.reads==io.writes && io.waits<=6);
++    }
++    for (unsigned i=0;i<8;i++) {
++        Fake io; PonProbe p;
++        io.reg[0x15]=io.reg[0x18]=0;
++        assert(!p.request(3) && p.request(1)); p.step(io,false);
++        assert(p.request(3) && !p.request(2) && !p.request(3));
++        if (i==1) io.route=false;
++        if (i==2) io.reg[0x15]=1;
++        if (i==3) io.reg[0x18]=1;
++        p.step(io,false);
++        if (i>=1 && i<=3) {
++            assert((p.get()&255)==PonProbe::Failed && !io.pulses && io.writes==2);
++            continue;
++        }
++        assert((p.get()&255)==PonProbe::Armed);
++        io.pic=i==4?129:128;
++        io.reg[0x18]=i==5?0:128;
++        if (i==6) io.reg[0x15]|=1;
++        p.step(io,i!=7);
++        assert(io.pulses==(i==0?1u:0u));
++        if (!i) assert(p.get()==(PonProbe::Hit|(127u<<16)) && io.acks==1);
++    }
++    puts("PASS PON isolated gate guard, failed readback, pending and restoration");
+     for (unsigned i=0;i<11;++i) {
+         Fake io; PonProbe p;
+         p.step(io,false); assert(!io.opened && !io.writes);
+diff --git a/tests/gaokun_wake_host.cpp b/tests/gaokun_wake_host.cpp
+index 46160d2..101a903 100644
+--- a/tests/gaokun_wake_host.cpp
++++ b/tests/gaokun_wake_host.cpp
+@@ -44,7 +44,7 @@ static int readObs8(int apid, uint8_t reg, uint8_t *out) {
+     return 0;
+ }
+ }
+-static uint32_t armcpu_gaokun_wake_lines() { return 0xfff; }
++static uint32_t armcpu_gaokun_wake_lines() { return 0xa07fff; }
+ #include "GaokunWake.inc"
+ int main() {
+     using namespace gaokun_spmi;
+@@ -80,11 +80,11 @@ int main() {
+     assert(!gPonRoute.canInspect(12,0) && gPonRoute.canInspect(11,0));
+     char buf[384];
+     uint32_t pdc[0x1004/4]={}, summary[13]={};
+-    for (unsigned v : {0u,0x020700u,0x030000u,0x0301ffu,0x030200u,0x040000u,~0u}) {
++    for (unsigned v : {0u,0x0203ffu,0x020400u,0x020401u,0x020700u,0x030000u,0x0301ffu,0x030200u,0x040000u,~0u}) {
+         for (unsigned cfg=0;cfg<16;cfg++) for (unsigned bank=0;bank<4;bank++) {
+             pdc[0x1000/4]=v; pdc[0x114/4]=cfg; pdc[0x10/4]=bank;
+             inspectPdc(pdc);
+-            const bool ok=v>=0x020700 && v<0x040000;
++            const bool ok=v==0x020400 || (v>=0x020700 && v<0x040000);
+             assert(gPdcVersion==v && gPdcType==(ok?int(cfg%8):-1));
+             assert(gPdcEnabled==(ok?int(v>=0x030200 ? cfg/8 : bank/2):-1));
+         }
+@@ -97,7 +97,7 @@ int main() {
+     summary[12]=0; sampleOwner(summary,0);
+     summary[12]=33; sampleOwner(summary,1);
+     assert(gAccSamples[0]==1 && gAccSamples[1]==7 && gAccSamples[2]==5);
+-    puts("PASS PDC v2.7/v3.0/v3.2 layout, unknown versions and EE0 group 12");
++    puts("PASS PDC v2.4/v2.7/v3.0/v3.2 layout, unknown versions and EE0 group 12");
+     assert(!wakeRead(buf,sizeof(buf)));
+     gWakeOwner=0;
+     for (unsigned i=0;i<64;i++) {
+@@ -110,6 +110,7 @@ int main() {
+     calls=0; recordWake(2);
+     const int len=wakeRead(buf,sizeof(buf));
+     assert(len==int(strlen(buf)+1));
++    assert(strstr(buf,"edge=1 group=1 bootcpu=1 prio=160 gate=0"));
+     assert(strstr(buf,"down=1 up=1 errors=0"));
+     assert(strstr(buf,"matches=1 local=1 flags=1 rx=11 ee=0 access=0 pending=128"));
+     assert(maps==66 && released==65 && !locked);
