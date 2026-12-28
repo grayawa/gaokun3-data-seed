@@ -1,0 +1,202 @@
+diff --git a/board/gaokun3/native/GaokunBacklightSysctl.c b/board/gaokun3/native/GaokunBacklightSysctl.c
+index 113d670..ebf21ae 100644
+--- a/board/gaokun3/native/GaokunBacklightSysctl.c
++++ b/board/gaokun3/native/GaokunBacklightSysctl.c
+@@ -83,7 +83,7 @@ extern int gaokun_wake_read(char *, size_t);
+ static int gaokun_wake_sysctl SYSCTL_HANDLER_ARGS {
+ #pragma unused(oidp, arg1, arg2)
+     if (req->newptr || kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+-    char text[256];
++    char text[384];
+     int n = gaokun_wake_read(text, sizeof(text));
+     return gaokun_snapshot_out(req, text, sizeof(text), n);
+ }
+diff --git a/board/gaokun3/native/GaokunPonChannel.inc b/board/gaokun3/native/GaokunPonChannel.inc
+index c0cba8e..7553bc7 100644
+--- a/board/gaokun3/native/GaokunPonChannel.inc
++++ b/board/gaokun3/native/GaokunPonChannel.inc
+@@ -4,6 +4,8 @@
+ struct PonChannel {
+     IOMemoryMap *map = nullptr;
+     volatile uint32_t *regs = nullptr;
++    IOMemoryMap *ownerMap = nullptr;
++    volatile const uint32_t *owner = nullptr;
+     bool uncertain = false;
+     unsigned open() {
+         using namespace gaokun_spmi;
+@@ -25,9 +27,24 @@ struct PonChannel {
+         if (!map) return PonProbe::Map;
+         regs = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+         if (!regs) { close(); return PonProbe::Map; }
++        for (unsigned i=0;i<3;++i) __atomic_store_n(&gAccSamples[i],0u,__ATOMIC_RELEASE);
++        auto *pdc = mapMmio(0x0b220000ULL,0x4000);
++        if (!pdc) { close(); return PonProbe::Map; }
++        auto *base = reinterpret_cast<volatile const uint32_t *>(pdc->getVirtualAddress());
++        if (base) inspectPdc(base);
++        pdc->release();
++        if (!base) { close(); return PonProbe::Map; }
++        ownerMap = mapMmio(0x0e700000ULL,0x4000);
++        if (ownerMap) owner = reinterpret_cast<volatile const uint32_t *>(ownerMap->getVirtualAddress());
++        if (!owner) { close(); return PonProbe::Map; }
++        sampleOwner(owner,0);
+         return 0;
+     }
+     void close() {
++        if (owner) sampleOwner(owner,2);
++        owner = nullptr;
++        if (ownerMap) ownerMap->release();
++        ownerMap = nullptr;
+         regs = nullptr;
+         map->release();
+         map = nullptr;
+@@ -45,7 +62,9 @@ struct PonChannel {
+     // Never modify ACC_ENABLE, a sibling IRQ, or a pre-existing pending bit.
+     __attribute__((noinline)) bool ackPower() {
+         using namespace gaokun_spmi;
+-        if (!regs || uncertain || !lockEnter()) return false;
++        if (!regs || !owner || uncertain) return false;
++        sampleOwner(owner,1);
++        if (!lockEnter()) return false;
+         const uint32_t entry = g_arb.core[kApidMapV5/4+389];
+         bool allowed = (entry & 0x010fff00u) == (0x01000000u | (kPonPpid<<8)) &&
+                        !(g_arb.cnfg[kOwnerV5/4+389]&7u) &&
+diff --git a/board/gaokun3/native/GaokunPonProbe.h b/board/gaokun3/native/GaokunPonProbe.h
+index 4356147..3da3b47 100644
+--- a/board/gaokun3/native/GaokunPonProbe.h
++++ b/board/gaokun3/native/GaokunPonProbe.h
+@@ -17,7 +17,9 @@ struct PonProbe {
+     }
+     bool request(unsigned mode) {
+         unsigned old = get();
+-        if (!((mode == Check && old == Idle) ||
++        if (!((mode == Check && (old == Idle ||
++              // Require a fresh preflight for each complete, acknowledged event.
++              (old & ~(128u<<16)) == (Hit | (127u<<16)))) ||
+               (mode == Listen && ((old & 255) == Checked || (old & 255) == Expired)))) return false;
+         return __atomic_compare_exchange_n(&status,&old,mode,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+     }
+diff --git a/board/gaokun3/native/GaokunWake.inc b/board/gaokun3/native/GaokunWake.inc
+index dc7a9d7..fb36a38 100644
+--- a/board/gaokun3/native/GaokunWake.inc
++++ b/board/gaokun3/native/GaokunWake.inc
+@@ -2,6 +2,30 @@
+ // Sample only on initialization and debounced power transitions.
+ // No acknowledgement or interrupt mask writes.
+ static int gWakeOwner = -1;
++// PDC pin 1 and the EE0 owner status group containing APID 389.
++// Linux qcom-pdc.c and spmi-pmic-arb.c (SC8280XP v5).
++static uint32_t gPdcVersion, gAccSamples[3];
++static int gPdcType=-1, gPdcEnabled=-1;
++static __attribute__((noinline)) void inspectPdc(volatile const uint32_t *base) {
++    const uint32_t v=base[0x1000/4];
++    int type=-1, enabled=-1;
++    // Avoid reading a bank on a layout we do not recognize.
++    if (v>=0x020700 && v<0x040000) {
++        const uint32_t cfg=base[0x114/4];
++        type=int(cfg&7u);
++        enabled=int(v>=0x030200 ? ((cfg>>3)&1u) : ((base[0x10/4]>>1)&1u));
++    }
++    __atomic_store_n(&gPdcType,type,__ATOMIC_RELEASE);
++    __atomic_store_n(&gPdcEnabled,enabled,__ATOMIC_RELEASE);
++    __atomic_store_n(&gPdcVersion,v,__ATOMIC_RELEASE);
++}
++static __attribute__((noinline)) void sampleOwner(volatile const uint32_t *base, unsigned slot) {
++    // Zero means no sample. Bit 0 marks a sample, bit 1 is PON and
++    // bit 2 notes activity elsewhere in this 32-channel group.
++    const uint32_t mask=1u<<(389%32), bits=base[389/32];
++    const unsigned value=1u | ((bits&mask)?2u:0u) | ((bits&~mask)?4u:0u);
++    __atomic_store_n(&gAccSamples[slot],value,__ATOMIC_RELEASE);
++}
+ static uint32_t gWakeSamples[3], gWakeDown, gWakeUp, gWakeErrors;
+ // Linux spmi-pmic-arb.c, v5: the highest matching IRQ-owner APID wins.
+ // Keep write and IRQ ownership separate even when there is only one match.
+@@ -87,12 +111,19 @@ static int wakeRead(char *s, size_t n) {
+     if (!boot) return 0;
+     const int len = snprintf(s,n,
+         "v=2 apid=%d owner=%d down=%u up=%u errors=%u boot=%u press=%u release=%u gic=%u"
+-        " matches=%u local=%u flags=%u rx=%d ee=%d access=%d pending=%d",
++        " matches=%u local=%u flags=%u rx=%d ee=%d access=%d pending=%d"
++        " pdc=%u type=%d enabled=%d acc0=%u acc1=%u acc2=%u",
+         g_ponApid, gWakeOwner, __atomic_load_n(&gWakeDown, __ATOMIC_ACQUIRE),
+         __atomic_load_n(&gWakeUp, __ATOMIC_ACQUIRE), __atomic_load_n(&gWakeErrors, __ATOMIC_ACQUIRE),
+         boot, __atomic_load_n(&gWakeSamples[1], __ATOMIC_ACQUIRE),
+         __atomic_load_n(&gWakeSamples[2], __ATOMIC_ACQUIRE), armcpu_gaokun_wake_lines(),
+         gPonRoute.matches, gPonRoute.local, gPonRoute.flagged, gPonRoute.receiver,
+-        gPonRoute.ee, gPonRoute.access, gPonRoute.pending);
++        gPonRoute.ee, gPonRoute.access, gPonRoute.pending,
++        __atomic_load_n(&gPdcVersion,__ATOMIC_ACQUIRE),
++        __atomic_load_n(&gPdcType,__ATOMIC_ACQUIRE),
++        __atomic_load_n(&gPdcEnabled,__ATOMIC_ACQUIRE),
++        __atomic_load_n(&gAccSamples[0],__ATOMIC_ACQUIRE),
++        __atomic_load_n(&gAccSamples[1],__ATOMIC_ACQUIRE),
++        __atomic_load_n(&gAccSamples[2],__ATOMIC_ACQUIRE));
+     return len > 0 && size_t(len) < n ? len+1 : 0;
+ }
+diff --git a/tests/gaokun_pon_host.cpp b/tests/gaokun_pon_host.cpp
+index 8c3a6c2..7c4e8cc 100644
+--- a/tests/gaokun_pon_host.cpp
++++ b/tests/gaokun_pon_host.cpp
+@@ -127,6 +127,24 @@ int main() {
+     }
+     { Fake io; PonProbe p; io.pic=128; assert(p.request(1)); p.step(io,false);
+       assert(!io.acks && !io.writes && io.pic==128); }
++    // Only a full clean event allows another preflight. Held keys abort it.
++    for (unsigned i=0;i<3;i++) {
++        Fake io; PonProbe p; arm(p,io);
++        io.slow=i==1; io.reg[0x18]|=128; io.pic=128;
++        p.step(io,true);
++        assert(!p.request(2) && p.request(1));
++        p.step(io,i==2);
++        if (i==2) assert((p.get()&255)==PonProbe::Failed && io.writes==5);
++        else {
++            assert(p.request(2)); p.step(io,false);
++            io.reg[0x18]|=128; io.pic=128; p.step(io,true);
++            assert((p.get()&255)==PonProbe::Hit && io.acks==2 && io.closed==4);
++        }
++    }
++    for (unsigned i=0;i<256;i++) {
++        PonProbe p; p.publish(PonProbe::Hit,0,i,0);
++        assert(p.request(1)==(i==127 || i==255));
++    }
+     // The CI67 failure: the latch drops on mask but PIC bit 7 remains.
+     for (unsigned before : {0u,128u,129u}) for (unsigned after : {0u,128u,129u}) {
+         Fake io; PonProbe p; arm(p,io);
+diff --git a/tests/gaokun_wake_host.cpp b/tests/gaokun_wake_host.cpp
+index 32130e4..46160d2 100644
+--- a/tests/gaokun_wake_host.cpp
++++ b/tests/gaokun_wake_host.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include <cassert>
++#include <initializer_list>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
+@@ -77,7 +78,26 @@ int main() {
+     assert(maps==2 && released==1 && gPonRoute.access==0 && gPonRoute.pending==128);
+     assert(!gPonRoute.canInspect(-1,0) && !gPonRoute.canInspect(11,1));
+     assert(!gPonRoute.canInspect(12,0) && gPonRoute.canInspect(11,0));
+-    char buf[256];
++    char buf[384];
++    uint32_t pdc[0x1004/4]={}, summary[13]={};
++    for (unsigned v : {0u,0x020700u,0x030000u,0x0301ffu,0x030200u,0x040000u,~0u}) {
++        for (unsigned cfg=0;cfg<16;cfg++) for (unsigned bank=0;bank<4;bank++) {
++            pdc[0x1000/4]=v; pdc[0x114/4]=cfg; pdc[0x10/4]=bank;
++            inspectPdc(pdc);
++            const bool ok=v>=0x020700 && v<0x040000;
++            assert(gPdcVersion==v && gPdcType==(ok?int(cfg%8):-1));
++            assert(gPdcEnabled==(ok?int(v>=0x030200 ? cfg/8 : bank/2):-1));
++        }
++    }
++    for (unsigned slot=0;slot<3;slot++) for (unsigned i=0;i<32;i++) {
++        summary[12]=1u<<i;
++        sampleOwner(summary,slot);
++        assert(gAccSamples[slot]==(i==5?3u:5u));
++    }
++    summary[12]=0; sampleOwner(summary,0);
++    summary[12]=33; sampleOwner(summary,1);
++    assert(gAccSamples[0]==1 && gAccSamples[1]==7 && gAccSamples[2]==5);
++    puts("PASS PDC v2.7/v3.0/v3.2 layout, unknown versions and EE0 group 12");
+     assert(!wakeRead(buf,sizeof(buf)));
+     gWakeOwner=0;
+     for (unsigned i=0;i<64;i++) {
