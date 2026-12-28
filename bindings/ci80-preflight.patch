@@ -1,0 +1,184 @@
+diff --git a/board/gaokun3/native/GaokunPonChannel.inc b/board/gaokun3/native/GaokunPonChannel.inc
+index 70d064b..cd1c4da 100644
+--- a/board/gaokun3/native/GaokunPonChannel.inc
++++ b/board/gaokun3/native/GaokunPonChannel.inc
+@@ -176,6 +176,9 @@ struct PonChannel {
+         lockLeave();
+         return allowed;
+     }
++    void recordRecheck() const {
++        __atomic_fetch_add(&gPonRechecks,1u,__ATOMIC_RELAXED);
++    }
+     void settle() const {
+         IODelay(10);
+     }
+diff --git a/board/gaokun3/native/GaokunPonProbe.h b/board/gaokun3/native/GaokunPonProbe.h
+index 2c639fd..549b79c 100644
+--- a/board/gaokun3/native/GaokunPonProbe.h
++++ b/board/gaokun3/native/GaokunPonProbe.h
+@@ -146,7 +146,7 @@ struct PonProbe {
+               (mode == Listen && ((old & 255) == Checked || (old & 255) == Expired)))) return false;
+         return __atomic_compare_exchange_n(&status,&old,mode,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+     }
+-    template<class IO> void stop(IO &io, unsigned error, unsigned evidence, unsigned bus, bool badRoute=false) {
++    template<class IO> void stop(IO &io, unsigned error, unsigned evidence, unsigned bus, bool badRoute=false, bool releasedEdge=false) {
+         // CI67: a fresh latch can disappear when EN_CLR takes effect.
+         // Remember a sole matching PIC bit while that latch is still known.
+         const bool witnessed = !error && (evidence & 4u) &&
+@@ -201,7 +201,13 @@ struct PonProbe {
+         evidence |= 16;
+         if (error) publish(Failed, error, evidence, bus);
+         else if (badRoute) publish(Failed, Parent, evidence, bus);
+-        else if ((get() & 255) == Check)
++        else if (releasedEdge && get()==Check && witnessed &&
++                 (evidence & ~128u)==125u && !en && !latch) {
++            // The evidence flags mark a single retry. Only a clean
++            // preflight on a later worker tick may publish Checked.
++            io.recordRecheck();
++            publish(Check,0,evidence,0);
++        } else if ((get() & 255) == Check)
+             publish((evidence & 6) ? Failed : Checked, (evidence & 6) ? Unexpected : 0, evidence, 0);
+         else publish((evidence & 6) ? Hit : Expired, 0, evidence, 0);
+     }
+@@ -231,7 +237,24 @@ struct PonProbe {
+                 if (bus) publish(Failed, Enable, 0, bus);
+                 else if (!io.read(0x15,en) || !(en & kPowerBit))
+                     stop(io, Verify, 0, 0);
+-                else if (state == Check) stop(io, 0, 1, 0);
++                else if (state == Check) {
++                    // An edge while delivery was disabled can appear only
++                    // after EN_SET. EN_CLR may hide the PMIC latch while the
++                    // arbiter still reports it. Observe both before masking.
++                    io.settle();
++                    if (!io.read(0x18,latch) || !io.read(0x10,rt)) {
++                        stop(io,Read,1,0);
++                    } else if (rt & kPowerBit) {
++                        stop(io,Busy,1,0);
++                    } else if (latch==kPowerBit && en==kPowerBit &&
++                               io.parentMasked() && io.gateClosed() && io.pending()==kPowerBit) {
++                        // stop() requires a second isolated observation
++                        // before masking and revalidates before the ACK.
++                        stop(io,0,5,0,false,true);
++                    } else {
++                        stop(io,(latch & kPowerBit) ? Unexpected : 0u,1,0);
++                    }
++                }
+                 else if (direct && (en!=kPowerBit || !ponDirectOpen(io)))
+                     stop(io, Parent, 1, 0);
+                 else {
+diff --git a/board/gaokun3/native/GaokunWake.inc b/board/gaokun3/native/GaokunWake.inc
+index e56e9f3..ed29b6e 100644
+--- a/board/gaokun3/native/GaokunWake.inc
++++ b/board/gaokun3/native/GaokunWake.inc
+@@ -9,6 +9,7 @@ static unsigned gPonAttached, gPonCalls, gPonMaskError;
+ static int gPonEarly=-1;
+ static unsigned gPonWaits[4];
+ static int gPonNotify=-1;
++static unsigned gPonRechecks;
+ static int gPdcType=-1, gPdcEnabled=-1;
+ static __attribute__((noinline)) void inspectPdc(volatile const uint32_t *base) {
+     const uint32_t v=base[0x1000/4];
+@@ -119,7 +120,7 @@ static int wakeRead(char *s, size_t n) {
+         "v=2 apid=%d owner=%d down=%u up=%u errors=%u boot=%u press=%u release=%u gic=%u"
+         " matches=%u local=%u flags=%u rx=%d ee=%d access=%d pending=%d"
+         " pdc=%u type=%d enabled=%d acc0=%u acc1=%u acc2=%u"
+-        " edge=%u group=%u bootcpu=%u prio=%u gate=%u handler=%u calls=%u maskerr=%u early=%d ticks=%u woke=%u raced=%u waiterr=%u notify=%d",
++        " edge=%u group=%u bootcpu=%u prio=%u gate=%u handler=%u calls=%u maskerr=%u early=%d ticks=%u woke=%u raced=%u waiterr=%u notify=%d rechecks=%u",
+         g_ponApid, gWakeOwner, __atomic_load_n(&gWakeDown, __ATOMIC_ACQUIRE),
+         __atomic_load_n(&gWakeUp, __ATOMIC_ACQUIRE), __atomic_load_n(&gWakeErrors, __ATOMIC_ACQUIRE),
+         boot, __atomic_load_n(&gWakeSamples[1], __ATOMIC_ACQUIRE),
+@@ -142,6 +143,7 @@ static int wakeRead(char *s, size_t n) {
+         __atomic_load_n(&gPonWaits[1],__ATOMIC_ACQUIRE),
+         __atomic_load_n(&gPonWaits[2],__ATOMIC_ACQUIRE),
+         __atomic_load_n(&gPonWaits[3],__ATOMIC_ACQUIRE),
+-        __atomic_load_n(&gPonNotify,__ATOMIC_ACQUIRE));
++        __atomic_load_n(&gPonNotify,__ATOMIC_ACQUIRE),
++        __atomic_load_n(&gPonRechecks,__ATOMIC_RELAXED));
+     return len > 0 && size_t(len) < n ? len+1 : 0;
+ }
+diff --git a/tests/gaokun_pon_host.cpp b/tests/gaokun_pon_host.cpp
+index c540c55..851dc88 100644
+--- a/tests/gaokun_pon_host.cpp
++++ b/tests/gaokun_pon_host.cpp
+@@ -68,6 +68,9 @@ struct Fake {
+     unsigned open() { if (!openError) ++opened; return openError; }
+     unsigned pic=0, acks=0, waits=0;
+     bool hideOnMask=false, witnessed=false;
++    unsigned enabledLatch=0, enabledPic=0, rechecks=0;
++    bool heldOnEnable=false;
++    void recordRecheck() { ++rechecks; }
+     unsigned onMask=256;
+     bool deny=false, stuck=false, changed=false, slow=false;
+     bool parentMasked() { return !blocked; }
+@@ -93,7 +96,12 @@ struct Fake {
+     unsigned write(unsigned i) {
+         assert(opened>closed && i>=0x14 && i<=0x16);
+         if (++writes==failWrite) return 16;
+-        if (i==0x15 && !ignore) reg[i]|=128;
++        if (i==0x15 && !ignore) {
++            reg[i]|=128;
++            reg[0x18]|=enabledLatch;
++            pic|=enabledPic;
++            if (heldOnEnable) reg[0x10]|=128;
++        }
+         if (i==0x16) {
+             reg[0x15]&=127;
+             witnessed=(reg[0x18]&128) && pic==128;
+@@ -302,7 +310,39 @@ int main() {
+         assert(!io.writes && (p.get()&255)==PonProbe::Failed && io.opened==io.closed);
+         assert(!p.request(2) && !p.request(1));
+     }
+-    for(unsigned i=1;i<=10;i++) {
++    // CI79: a released key edge can be unmasked by the preflight
++    // itself. The PMIC indication then disappears before the PIC bit.
++    for (unsigned i=0;i<12;i++) {
++        Fake io; PonProbe p;
++        io.reg[0x15]=io.reg[0x18]=0;
++        io.enabledLatch=io.enabledPic=128;
++        io.hideOnMask=i!=1;
++        if (i==2) io.enabledLatch=0;
++        if (i==3) io.enabledPic=129;
++        if (i==4) io.heldOnEnable=true;
++        if (i==5) io.onMask=129;
++        if (i==6) io.deny=true;
++        if (i==7) io.stuck=true;
++        if (i==8) io.onMask=0;
++        if (i==9) io.enabledLatch=129;
++        if (i==10) io.failWrite=3;
++        assert(p.request(1)); p.step(io,false);
++        assert(!io.reg[0x15] && io.closed==1 && !io.opens && !io.pulses);
++        if (i<2 || i==11) {
++            assert(io.rechecks==1 && io.acks==1 && !io.pic);
++            assert((p.get()&255)==PonProbe::Check && !p.request(5));
++            if (i!=11) io.enabledLatch=io.enabledPic=0;
++            p.step(io,false);
++            assert(io.closed==2 && io.rechecks==1);
++            if (i!=11) assert(p.get()==(PonProbe::Checked|(25u<<16)) && p.request(5));
++            else assert((p.get()&255)==PonProbe::Failed && !p.request(5));
++        } else {
++            assert((p.get()&255)==PonProbe::Failed && !io.rechecks && !p.request(5));
++            assert(io.acks==unsigned(i==7 || i==10));
++        }
++    }
++    puts("PASS preflight isolated released edge, clean recheck and bounded failure");
++    for(unsigned i=1;i<=12;i++) {
+         Fake io; PonProbe p;
+         io.failRead=i;
+         assert(p.request(1)); p.step(io,false);
+@@ -335,6 +375,7 @@ int main() {
+     }
+     for (unsigned i=0;i<9;i++) {
+         Fake io; PonProbe p; arm(p,io);
++        const unsigned beforeStop=io.waits;
+         if (i!=6) io.reg[0x18]|=128;
+         io.pic=i==3 ? 129 : 128;
+         io.deny=i==1; io.stuck=i==2; io.changed=i==4; io.blocked=i==5; io.slow=i==7;
+@@ -348,7 +389,7 @@ int main() {
+             assert((p.get()>>16)==(i==0?127u:255u));
+         } else {
+             assert(state==PonProbe::Failed && !p.request(2));
+-            if (i==2 || i==6) assert(reason==PonProbe::PicStuck && io.waits==3);
++            if (i==2 || i==6) assert(reason==PonProbe::PicStuck && io.waits==beforeStop+3);
+             else if (i==3) assert(reason==PonProbe::Sibling && io.pic==129);
+             else if (i==8) assert(reason==PonProbe::Clear);
+             else assert(reason==PonProbe::AckRejected);

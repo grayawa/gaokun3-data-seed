@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI79 Gaokun3 26C62 explicit software sleep
+run-name: CI80 Gaokun3 26C62 power button preflight
 on: workflow_dispatch
 permissions:
   contents: read
@@ -147,6 +147,10 @@ jobs:
           native_sleep_tree=$(git write-tree)
           test "$native_sleep_tree" = 5b990c36becdf9881603d889c91bbc5b55968180
           echo "native_sleep_tree=$native_sleep_tree" >> ../sources.txt
+          git apply --index --whitespace=nowarn ../bindings/ci80-preflight.patch
+          pon_recheck_tree=$(git write-tree)
+          test "$pon_recheck_tree" = 101caddf4737306f4f78577e42ad9d0cb7745000
+          echo "pon_recheck_tree=$pon_recheck_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"
