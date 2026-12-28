@@ -1,0 +1,112 @@
+diff --git a/board/gaokun3/native/GaokunPonProbe.h b/board/gaokun3/native/GaokunPonProbe.h
+index cb403e2..4356147 100644
+--- a/board/gaokun3/native/GaokunPonProbe.h
++++ b/board/gaokun3/native/GaokunPonProbe.h
+@@ -22,6 +22,10 @@ struct PonProbe {
+         return __atomic_compare_exchange_n(&status,&old,mode,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+     }
+     template<class IO> void stop(IO &io, unsigned error, unsigned evidence, unsigned bus) {
++        // CI67: a fresh latch can disappear when EN_CLR takes effect.
++        // Remember a sole matching PIC bit while that latch is still known.
++        const bool witnessed = !error && (evidence & 4u) &&
++            io.parentMasked() && io.gateClosed() && io.pending() == kPowerBit;
+         // EN_CLR is write-one-to-clear. Never restore by rewriting a whole byte.
+         const unsigned disabled = io.write(0x16);
+         if (disabled) { publish(Failed, Disable, evidence, disabled); return; }
+@@ -31,8 +35,9 @@ struct PonProbe {
+             return;
+         }
+         evidence |= 8;
+-        // Only an observed new PON latch permits acknowledging the PIC.
+-        if (latch & kPowerBit) {
++        // The pre-mask observation alone never authorizes either clear.
++        // If the latch vanished, require the same isolated IRQ after masking.
++        if ((latch & kPowerBit) || witnessed) {
+             evidence |= 4;
+             const unsigned pending = io.pending();
+             if (pending & kPowerBit) {
+@@ -43,8 +48,10 @@ struct PonProbe {
+                 }
+                 evidence |= 64;
+             }
+-            const unsigned ack = io.write(0x14);
+-            if (ack) { publish(Failed, Clear, evidence, ack); return; }
++            if ((latch & kPowerBit) || (evidence & 64u)) {
++                const unsigned ack = io.write(0x14);
++                if (ack) { publish(Failed, Clear, evidence, ack); return; }
++            }
+         }
+         // Allow for deassertion delay, without issuing a second clear.
+         for (unsigned attempt=0; ; ++attempt) {
+diff --git a/tests/gaokun_pon_host.cpp b/tests/gaokun_pon_host.cpp
+index dd26a66..8c3a6c2 100644
+--- a/tests/gaokun_pon_host.cpp
++++ b/tests/gaokun_pon_host.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include <cassert>
++#include <initializer_list>
+ #include <cstdint>
+ #include <cstdio>
+ static constexpr uint8_t kPowerBit = 128;
+@@ -15,6 +16,8 @@ struct Fake {
+     }
+     unsigned open() { if (!openError) ++opened; return openError; }
+     unsigned pic=0, acks=0, waits=0;
++    bool hideOnMask=false, witnessed=false;
++    unsigned onMask=256;
+     bool deny=false, stuck=false, changed=false, slow=false;
+     bool parentMasked() { return !blocked; }
+     bool gateClosed() { return !changed; }
+@@ -22,7 +25,7 @@ struct Fake {
+     bool quiet() { return !blocked && gateClosed() && !pic; }
+     void settle() { ++waits; if (slow) pic=0; }
+     bool ackPower() {
+-        assert(pic==128 && (reg[0x18]&128) && !(reg[0x15]&128));
++        assert(pic==128 && ((reg[0x18]&128) || witnessed) && !(reg[0x15]&128));
+         if (deny || blocked || changed) return false;
+         ++acks;
+         if (!stuck && !slow) pic=0;
+@@ -40,7 +43,12 @@ struct Fake {
+         assert(opened>closed && i>=0x14 && i<=0x16);
+         if (++writes==failWrite) return 16;
+         if (i==0x15 && !ignore) reg[i]|=128;
+-        if (i==0x16) reg[0x15]&=127;
++        if (i==0x16) {
++            reg[0x15]&=127;
++            witnessed=(reg[0x18]&128) && pic==128;
++            if (hideOnMask) reg[0x18]&=127;
++            if (onMask<=255) pic=onMask;
++        }
+         if (i==0x14) { assert(!(reg[0x15]&128)); reg[0x18]&=127; }
+         return 0;
+     }
+@@ -119,6 +127,27 @@ int main() {
+     }
+     { Fake io; PonProbe p; io.pic=128; assert(p.request(1)); p.step(io,false);
+       assert(!io.acks && !io.writes && io.pic==128); }
++    // The CI67 failure: the latch drops on mask but PIC bit 7 remains.
++    for (unsigned before : {0u,128u,129u}) for (unsigned after : {0u,128u,129u}) {
++        Fake io; PonProbe p; arm(p,io);
++        io.hideOnMask=true; io.reg[0x18]|=128; io.pic=before; io.onMask=after;
++        p.step(io,true);
++        const bool valid=before==128 && after==128;
++        assert(io.acks==unsigned(valid) && io.writes==(valid?5u:4u));
++        assert(io.closed==2 && io.reg[0x15]==1 && io.reg[0x18]==2);
++        if (valid) assert(p.get()==(PonProbe::Hit|(127u<<16)) && !io.pic);
++        else if (after) assert((p.get()&255)==PonProbe::Failed && io.pic==after);
++        else assert((p.get()&255)==PonProbe::Hit);
++    }
++    for (unsigned i=0;i<4;i++) {
++        Fake io; PonProbe p; arm(p,io); io.hideOnMask=true;
++        io.reg[0x18]|=128; io.pic=128;
++        io.deny=i==0; io.blocked=i==1; io.changed=i==2;
++        if (i==3) io.failRead=io.reads+1;
++        p.step(io,true);
++        assert(!io.acks && io.writes==4 && (p.get()&255)==PonProbe::Failed);
++    }
++    puts("PASS disappearing latch, double PIC witness and refusal cases");
+     puts("PASS masked PIC ack ordering, races, siblings, timeout, stale and delayed events");
+     puts("PASS PON preflight, W1C bit isolation, failures, press, missed polling and timeout");
+ }
+\ No newline at end of file
