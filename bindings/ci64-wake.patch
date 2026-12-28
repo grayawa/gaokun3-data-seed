@@ -1,0 +1,280 @@
+diff --git a/board/gaokun3/native/GaokunBacklightSysctl.c b/board/gaokun3/native/GaokunBacklightSysctl.c
+index 4e2e88c..6282a17 100644
+--- a/board/gaokun3/native/GaokunBacklightSysctl.c
++++ b/board/gaokun3/native/GaokunBacklightSysctl.c
+@@ -65,6 +65,17 @@ static int gaokun_snapshot_out(struct sysctl_req *req, char *text, size_t capaci
+ }
+ 
+ #if GK3_MAIN
++extern int gaokun_wake_read(char *, size_t);
++static int gaokun_wake_sysctl SYSCTL_HANDLER_ARGS {
++#pragma unused(oidp, arg1, arg2)
++    if (req->newptr || kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
++    char text[256];
++    int n = gaokun_wake_read(text, sizeof(text));
++    return gaokun_snapshot_out(req, text, sizeof(text), n);
++}
++SYSCTL_PROC(_kern, OID_AUTO, gaokun_wake, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++            NULL, 0, gaokun_wake_sysctl, "A", "PMIC power and parent interrupt snapshots");
++
+ extern int gaokun_sleep_read(char *, size_t);
+ static int gaokun_sleep_sysctl SYSCTL_HANDLER_ARGS {
+ #pragma unused(oidp, arg1, arg2)
+diff --git a/board/gaokun3/native/GaokunWake.inc b/board/gaokun3/native/GaokunWake.inc
+new file mode 100644
+index 0000000..21d972e
+--- /dev/null
++++ b/board/gaokun3/native/GaokunWake.inc
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Sample only on initialization and debounced power transitions.
++// No acknowledgement or interrupt mask writes.
++static int gWakeOwner = -1;
++static uint32_t gWakeSamples[3], gWakeDown, gWakeUp, gWakeErrors;
++static void recordWake(unsigned slot) {
++    uint32_t bits = 0;
++    // Linux spmi-pmic-arb: RT, edge type, high/low polarity, enable, latch.
++    constexpr uint8_t reg[] = {0x10, 0x11, 0x12, 0x13, 0x15, 0x18};
++    if (g_ponApid >= 0) {
++        for (unsigned i = 0; i < 6; ++i) {
++            uint8_t v = 0;
++            if (gaokun_spmi::readObs8(g_ponApid, reg[i], &v) != 0) {
++                __atomic_fetch_add(&gWakeErrors, 1u, __ATOMIC_RELAXED);
++                break;
++            }
++            bits |= 1u << (i+6);
++            if (v & kPowerBit) bits |= 1u << i;
++        }
++    }
++    bits |= armcpu_gaokun_wake_lines() << 12;
++    __atomic_store_n(&gWakeSamples[slot], bits | (1u << 31), __ATOMIC_RELEASE);
++    if (slot == 1) __atomic_fetch_add(&gWakeDown, 1u, __ATOMIC_RELEASE);
++    if (slot == 2) __atomic_fetch_add(&gWakeUp, 1u, __ATOMIC_RELEASE);
++}
++
++static int wakeRead(char *s, size_t n) {
++    const uint32_t boot = __atomic_load_n(&gWakeSamples[0], __ATOMIC_ACQUIRE);
++    if (!boot) return 0;
++    const int len = snprintf(s,n,
++        "v=1 apid=%d owner=%d down=%u up=%u errors=%u boot=%u press=%u release=%u gic=%u",
++        g_ponApid, gWakeOwner, __atomic_load_n(&gWakeDown, __ATOMIC_ACQUIRE),
++        __atomic_load_n(&gWakeUp, __ATOMIC_ACQUIRE), __atomic_load_n(&gWakeErrors, __ATOMIC_ACQUIRE),
++        boot, __atomic_load_n(&gWakeSamples[1], __ATOMIC_ACQUIRE),
++        __atomic_load_n(&gWakeSamples[2], __ATOMIC_ACQUIRE), armcpu_gaokun_wake_lines());
++    return len > 0 && size_t(len) < n ? len+1 : 0;
++}
+diff --git a/board/gaokun3/patches/armcpu/wake-lines.patch b/board/gaokun3/patches/armcpu/wake-lines.patch
+new file mode 100644
+index 0000000..8438dad
+--- /dev/null
++++ b/board/gaokun3/patches/armcpu/wake-lines.patch
+@@ -0,0 +1,32 @@
++--- a/ArmCpu.cpp
+++++ b/ArmCpu.cpp
++@@ -1102,6 +1102,29 @@
++   if (!gSleepEnabled) { return KERN_NOT_SUPPORTED; }
++   __atomic_store_n (&gSleepBoard, board, __ATOMIC_RELEASE);
++   return 0;
+++}
+++
+++// Gaokun3 fixed SPMI and EC parent SPIs. PPI state is from CPU0 initialization.
+++extern "C" uint32_t armcpu_gaokun_wake_lines (void);
+++extern "C" uint32_t armcpu_gaokun_wake_lines (void)
+++{
+++  if (!gDist || !armcpu_gic_ready) return 0;
+++  const uint32_t lines = ((read32 (gDist, 4) & 31u) + 1u) * 32u;
+++  uint32_t info = 1u << 9;
+++  if (armcpu_gic_boot[1] & (1u << kVirtualTimerPpi)) info |= 1u << 8;
+++  const uint32_t ids[] = {513, 676};
+++  for (unsigned i = 0; i < 2; ++i) {
+++    const uint32_t id = ids[i], off = (id / 32u) * 4u, bit = 1u << (id % 32u);
+++    if (id >= lines) continue;
+++    info |= 1u << (10u + i);
+++    uint32_t flags = 0;
+++    if (read32 (gDist, 0x100u + off) & bit) flags |= 1u;
+++    if (read32 (gDist, 0x200u + off) & bit) flags |= 2u;
+++    if (read32 (gDist, 0x300u + off) & bit) flags |= 4u;
+++    if (__atomic_load_n (&gSpiRoutes[id], __ATOMIC_ACQUIRE)) flags |= 8u;
+++    info |= flags << (4u * i);
+++  }
+++  return info;
++ }
++ 
++ static void sleepCoreOff (void)
+diff --git a/board/gaokun3/patches/r35/buttons-wake.patch b/board/gaokun3/patches/r35/buttons-wake.patch
+new file mode 100644
+index 0000000..762df7c
+--- /dev/null
++++ b/board/gaokun3/patches/r35/buttons-wake.patch
+@@ -0,0 +1,70 @@
++--- a/GaokunButtons.cpp
+++++ b/GaokunButtons.cpp
++@@ -14,6 +14,10 @@
++ #include <pexpert/pexpert.h>
++ 
++ extern "C" bool gaokun_button_hid(void);
+++
+++#if GK3_MAIN
+++extern "C" uint32_t armcpu_gaokun_wake_lines(void);
+++#endif
++ 
++ namespace {
++ 
++@@ -39,6 +43,10 @@
++ static uint8_t g_initPon = 0;
++ static uint8_t g_initGpio = 0xff;
++ 
+++#if GK3_MAIN
+++#include "GaokunWake.inc"
+++#endif
+++
++ static uint32_t sampleButtons() {
++   uint32_t mask = 0;
++   uint8_t pon = 0, gpio = 0xff;
++@@ -61,7 +69,11 @@
++     thread_terminate(current_thread());
++     return;
++   }
+++#if GK3_MAIN
+++  g_ponApid = gaokun_spmi::findApid(kPonPpid, &gWakeOwner);
+++#else
++   g_ponApid = gaokun_spmi::findApid(kPonPpid);
+++#endif
++   g_volUpApid = gaokun_spmi::findApid(kVolUpGpioPpid);
++   if (g_ponApid >= 0) (void)gaokun_spmi::readObs8(g_ponApid, kRegRtSts, &g_initPon);
++   if (g_volUpApid >= 0) (void)gaokun_spmi::readObs8(g_volUpApid, kRegRtSts, &g_initGpio);
++@@ -79,6 +91,9 @@
++   g_btnStage = 2;
++   uint32_t last = sampleButtons();
++   g_btnMask = last;
+++#if GK3_MAIN
+++  recordWake(0);
+++#endif
++ 
++   for (;;) {
++     IOSleep(25);
++@@ -88,6 +103,9 @@
++       IOSleep(10);
++       uint32_t confirm = sampleButtons();
++       if (confirm == cur && confirm != last) {
+++#if GK3_MAIN
+++        if ((last ^ confirm) & kReportPower) recordWake((confirm & kReportPower) ? 1u : 2u);
+++#endif
++         last = confirm;
++         g_btnMask = cur;
++         void (*sink)(void *, uint32_t) = __atomic_load_n(&g_btnSink, __ATOMIC_ACQUIRE);
++@@ -122,6 +140,13 @@
++   }
++ }
++ 
+++#if GK3_MAIN
+++int gaokun_wake_read(char *s, size_t n);
+++int gaokun_wake_read(char *s, size_t n) {
+++  return wakeRead(s, n);
+++}
+++#endif
+++
++ void gaokun_btn_stats(char *s,size_t n) {
++   snprintf(s,n,"BTN stage=%d pon=%d up=%d events=%u",g_btnStage,g_ponApid,g_volUpApid,g_btnReports);
++ }
+diff --git a/tests/check_rework.py b/tests/check_rework.py
+index ba3e8dc..9e8b6ff 100644
+--- a/tests/check_rework.py
++++ b/tests/check_rework.py
+@@ -76,7 +76,7 @@ def hosts(work):
+     bluetooth(work)
+     for name in ("gaokun_isa_emu_host", "gaokun_trackpad_host", "gaokun_usb_store_host", "gaokun_usb_media_host",
+                  "dcvs_host", "gaokun_dcvs_host", "gaokun_scan_fence_host", "gaokun_wifi_msi_host",
+-                 "gaokun_wc_frame_host", "gaokun_vm_fastpath_host", "gaokun_sleep_io_host", "gaokun_sleep_drain_host", "gaokun_nvme_probe_host", "slbounce_host"):
++                 "gaokun_wc_frame_host", "gaokun_vm_fastpath_host", "gaokun_sleep_io_host", "gaokun_sleep_drain_host", "gaokun_wake_host", "gaokun_nvme_probe_host", "slbounce_host"):
+         c = name == "slbounce_host"
+         source = ROOT / "tests" / (name + (".c" if c else ".cpp"))
+         compiler = ["clang", "-std=c11"] if c else ["clang++", "-std=c++17"]
+diff --git a/tests/gaokun_wake_host.cpp b/tests/gaokun_wake_host.cpp
+new file mode 100644
+index 0000000..1a676b5
+--- /dev/null
++++ b/tests/gaokun_wake_host.cpp
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++static constexpr uint8_t kPowerBit = 128;
++static int g_ponApid = 11;
++static unsigned calls;
++static int failAt = -1;
++static uint8_t input;
++namespace gaokun_spmi {
++static int readObs8(int apid, uint8_t reg, uint8_t *out) {
++    assert(apid==11);
++    const uint8_t allowed[] = {0x10,0x11,0x12,0x13,0x15,0x18};
++    const unsigned i=calls++;
++    assert(i<6 && reg==allowed[i]);
++    if (int(i)==failAt) return 1;
++    *out=uint8_t(0x7f | (((input>>i)&1u)<<7));
++    return 0;
++}
++}
++static uint32_t armcpu_gaokun_wake_lines() { return 0xfff; }
++#include "GaokunWake.inc"
++int main() {
++    char buf[256];
++    assert(!wakeRead(buf,sizeof(buf)));
++    gWakeOwner=0;
++    for (unsigned i=0;i<64;i++) {
++        calls=0;
++        input=uint8_t(i);
++        recordWake(0);
++        assert(calls==6 && gWakeSamples[0]==(0x80ffffc0u|i));
++    }
++    calls=0; recordWake(1);
++    calls=0; recordWake(2);
++    const int len=wakeRead(buf,sizeof(buf));
++    assert(len==int(strlen(buf)+1));
++    assert(strstr(buf,"down=1 up=1 errors=0"));
++    assert(!wakeRead(buf,8));
++    for (failAt=0;failAt<6;++failAt) {
++        calls=0;recordWake(1);
++        assert(((gWakeSamples[1]>>6)&63u)==((1u<<failAt)-1));
++    }
++    assert(gWakeErrors==6);
++    g_ponApid=-1;calls=0;recordWake(0);
++    assert(!calls && !(gWakeSamples[0]&0xfff));
++    puts("PASS power observation bits, inaccessible PMIC and read failures");
++}
+diff --git a/tools/_lib/board_drivers.py b/tools/_lib/board_drivers.py
+index 6f1b14f..c301972 100644
+--- a/tools/_lib/board_drivers.py
++++ b/tools/_lib/board_drivers.py
+@@ -33,7 +33,7 @@ def prepare(out):
+         "GaokunRtc.cpp",
+     ):
+         (out / name).write_text(source(name))
+-    for patch in ("backlight", "battery", "buttons", "rtc"):
++    for patch in ("backlight", "battery", "buttons", "buttons-wake", "rtc"):
+         run(
+             "git",
+             "apply",
+diff --git a/tools/_lib/rebuild.py b/tools/_lib/rebuild.py
+index ebcd01f..466e953 100644
+--- a/tools/_lib/rebuild.py
++++ b/tools/_lib/rebuild.py
+@@ -119,6 +119,8 @@ def armcpu():
+     )
+     if cover:
+         suffix += "-" + digest(cover)[:12]
++        wake = Z / "patches/armcpu/wake-lines.patch"
++        suffix += "-" + digest(wake)[:12]
+         cpu8 = Z / "patches/armcpu/cpu8.patch"
+         suffix += "-" + digest(cpu8)[:12]
+     if ordered:
+@@ -139,6 +141,7 @@ def armcpu():
+         if cover:
+             run("git", "apply", "--no-index", cover, cwd=stage)
+             run("git", "apply", "--no-index", cpu8, cwd=stage)
++            run("git", "apply", "--no-index", wake, cwd=stage)
+         if not dest.exists():
+             stage.rename(dest)
+         else:
