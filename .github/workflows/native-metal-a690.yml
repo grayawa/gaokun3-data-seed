@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI83 Gaokun3 26C62 USB cover resume
+run-name: CI83b Gaokun3 26C62 USB cover resume
 on: workflow_dispatch
 permissions:
   contents: read
@@ -161,7 +161,7 @@ jobs:
           echo "cover_tree=$cover_tree" >> ../sources.txt
           git apply --index --whitespace=nowarn ../bindings/ci83-wake.patch
           cover_wake_tree=$(git write-tree)
-          test "$cover_wake_tree" = 5f673da41751efe7bc5754366aed77b43e3f01ef
+          test "$cover_wake_tree" = 36345049352b682bdd005fcd40f342ade5398993
           echo "cover_wake_tree=$cover_wake_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
