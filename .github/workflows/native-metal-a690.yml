@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI65 Gaokun3 26C62 SPMI IRQ ownership
+run-name: CI66 Gaokun3 26C62 masked PON latch
 on: workflow_dispatch
 permissions:
   contents: read
@@ -91,6 +91,10 @@ jobs:
           route_tree=$(git write-tree)
           test "$route_tree" = b15e1e908703a26db0af0d8094f4153a4b17c5a6
           echo "route_tree=$route_tree" >> ../sources.txt
+          git apply --index --whitespace=nowarn ../bindings/ci66-pon.patch
+          pon_tree=$(git write-tree)
+          test "$pon_tree" = cca19b27bd37d57e7c5434e7e39572e758cbd6fb
+          echo "pon_tree=$pon_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"
