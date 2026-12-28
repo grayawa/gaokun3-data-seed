@@ -1,0 +1,265 @@
+diff --git a/board/gaokun3/native/GaokunNvme.cpp b/board/gaokun3/native/GaokunNvme.cpp
+index 0cc050a..1e2857a 100644
+--- a/board/gaokun3/native/GaokunNvme.cpp
++++ b/board/gaokun3/native/GaokunNvme.cpp
+@@ -1311,7 +1311,8 @@ extern "C" int gaokun_nap_enter(void);
+ extern "C" void gaokun_nap_finish(void);
+ extern "C" int gaokun_nap_read(char *,size_t);
+ 
+-extern "C" int gaokun_pon_recycle(void);
++extern "C" int gaokun_pon_recycle(int timer);
++extern "C" int gaokun_nap_timer_returned(void);
+ extern "C" int gaokun_nap_recycle(void);
+ extern "C" int gaokun_nap_recycle(void) {
+     unsigned rounds=0;
+@@ -1334,16 +1335,31 @@ extern "C" int gaokun_nap_recycle(void) {
+         if (gaokun_nap_seconds()==3)
+             return s.last_reason==ArmcpuWakeTimer && s.last_intid==27 &&
+                    s.asleep_ticks>=57600000 && s.asleep_ticks<76800000 && !gaokun_pon_request(0);
+-        return gaokun_nap_seconds()==20 && s.last_reason==ArmcpuWakeSource &&
+-               s.last_intid==513 && s.asleep_ticks<384000000 && gaokun_pon_recycle();
++        const unsigned seconds=gaokun_nap_seconds();
++        if (seconds!=20 && seconds!=120) return false;
++        const uint64_t deadline=uint64_t(seconds)*19200000u;
++        if (s.last_reason==ArmcpuWakeTimer)
++            return s.last_intid==27 && s.asleep_ticks>=deadline &&
++                   s.asleep_ticks<deadline+19200000u && gaokun_pon_recycle(1);
++        return s.last_reason==ArmcpuWakeSource && s.last_intid==513 &&
++               s.asleep_ticks<deadline && gaokun_pon_recycle(0);
+     },rounds==4) ? 0 : -1;
+ }
+ 
++// Called by the button worker with interrupts enabled. Acquire the
++// completed return before reading the boot CPU's published wake data.
++extern "C" int gaokun_nap_timer_returned(void) {
++    if (gNap.phase(0)!=GaokunNap::Returned) return 0;
++    const auto &s=armcpu_sleep_stats;
++    return s.phase==5 && s.entries==gNap.previous()+1 &&
++           s.last_reason==ArmcpuWakeTimer && s.last_intid==27;
++}
++
+ static bool gaokun_nap_ready() {
+     const auto &s=armcpu_sleep_stats;
+     return gaokun_nap_enabled() && arm64_platform_sleep_hook &&
+         armcpu_smp_conduit==1 && armcpu_smp_running==7 && armcpu_cpu_init_completed &&
+-        (gaokun_nap_seconds()==20 ? gaokun_pon_nap_ready() : !gaokun_pon_request(0)) &&
++        ((gaokun_nap_seconds()==20 || gaokun_nap_seconds()==120) ? gaokun_pon_nap_ready() : !gaokun_pon_request(0)) &&
+         s.entries==gNap.previous() && !s.unarmed && !s.cpu_off_failures &&
+         s.phase==(s.entries ? 5u : 0u) &&
+         DrainClock{19200000}.ready() && !gSleepIo.drain.failed();
+@@ -1392,7 +1408,7 @@ static bool napPrepareDemand() {
+     if (!gSleepIo.drain.idle()) return false;
+     if (gNap.phase(0)==GaokunNap::Returned && gaokun_nap_recycle()) return false;
+     if (gNap.phase(0)!=GaokunNap::Idle) return false;
+-    if (gaokun_nap_seconds()==20 && !gaokun_pon_nap_ready()) {
++    if ((gaokun_nap_seconds()==20 || gaokun_nap_seconds()==120) && !gaokun_pon_nap_ready()) {
+         __atomic_store_n(&napStage,2u,__ATOMIC_RELAXED);
+         // PON Checked (owner, gate, parent) then direct listener armed.
+         if (!gaokun_pon_request(0) && !napPonStep(1,(25<<16)|4)) return false;
+diff --git a/board/gaokun3/native/GaokunPonChannel.inc b/board/gaokun3/native/GaokunPonChannel.inc
+index cd1c4da..34aebb7 100644
+--- a/board/gaokun3/native/GaokunPonChannel.inc
++++ b/board/gaokun3/native/GaokunPonChannel.inc
+@@ -222,6 +222,7 @@ struct PonChannel {
+ };
+ static PonChannel gPonChannel;
+ static PonProbe gPonProbe;
++extern "C" int gaokun_nap_timer_returned(void);
+ 
+ struct PonButtonWait {
+     bool signaled() const { return gPonChannel.irqCount()!=0; }
+diff --git a/board/gaokun3/native/GaokunPonProbe.h b/board/gaokun3/native/GaokunPonProbe.h
+index 549b79c..725c33e 100644
+--- a/board/gaokun3/native/GaokunPonProbe.h
++++ b/board/gaokun3/native/GaokunPonProbe.h
+@@ -88,7 +88,7 @@ template<class Wait> static PonWait ponWaitOnce(Wait &wait) {
+     return wait.block();
+ }
+ struct PonProbe {
+-    enum : unsigned { Idle, Check, Listen, Armed, Checked, Hit, Expired, Failed, GateListen, IrqListen, DirectListen, Recycling };
++    enum : unsigned { Idle, Check, Listen, Armed, Checked, Hit, Expired, Failed, GateListen, IrqListen, DirectListen, Recycling, TimerClosed };
+     enum : unsigned { Route=1, Parent, Map, Busy, Config, Enable, Verify, Read,
+                       Disable, Clear, Restore, Unexpected, AckRejected, LatchRead,
+                       LatchStuck, GateChanged, Sibling, PicStuck };
+@@ -128,6 +128,16 @@ struct PonProbe {
+         publish(Idle,0,0,0);
+         return true;
+     }
++    // A timer wake has no button event to consume. Require the worker
++    // to have closed the gate, masked the parent and observed no IRQ.
++    bool recycleTimer(unsigned gate, unsigned attached, unsigned *calls,
++                      unsigned maskError, uint32_t lines) {
++        unsigned old=TimerClosed|(25u<<16);
++        return gate==91 && attached==1 && !maskError &&
++               (lines&0xff570fu)==0xa04708u && !__atomic_load_n(calls,__ATOMIC_ACQUIRE) &&
++               __atomic_compare_exchange_n(&status,&old,unsigned(Idle),false,
++                                           __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
++    }
+     bool request(unsigned mode) {
+         unsigned old = get();
+         if (mode==5) {
+@@ -146,7 +156,7 @@ struct PonProbe {
+               (mode == Listen && ((old & 255) == Checked || (old & 255) == Expired)))) return false;
+         return __atomic_compare_exchange_n(&status,&old,mode,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+     }
+-    template<class IO> void stop(IO &io, unsigned error, unsigned evidence, unsigned bus, bool badRoute=false, bool releasedEdge=false) {
++    template<class IO> void stop(IO &io, unsigned error, unsigned evidence, unsigned bus, bool badRoute=false, bool releasedEdge=false, bool timer=false) {
+         // CI67: a fresh latch can disappear when EN_CLR takes effect.
+         // Remember a sole matching PIC bit while that latch is still known.
+         const bool witnessed = !error && (evidence & 4u) &&
+@@ -201,6 +211,10 @@ struct PonProbe {
+         evidence |= 16;
+         if (error) publish(Failed, error, evidence, bus);
+         else if (badRoute) publish(Failed, Parent, evidence, bus);
++        else if (timer) {
++            if (evidence==25u && !en && !latch && !io.irqCount()) publish(TimerClosed,0,evidence,0);
++            else publish(Failed,Unexpected,evidence,0);
++        }
+         else if (releasedEdge && get()==Check && witnessed &&
+                  (evidence & ~128u)==125u && !en && !latch) {
+             // The evidence flags mark a single retry. Only a clean
+@@ -211,7 +225,7 @@ struct PonProbe {
+             publish((evidence & 6) ? Failed : Checked, (evidence & 6) ? Unexpected : 0, evidence, 0);
+         else publish((evidence & 6) ? Hit : Expired, 0, evidence, 0);
+     }
+-    template<class IO> void step(IO &io, bool down) {
++    template<class IO> void step(IO &io, bool down, bool timer=false) {
+         const unsigned state = get() & 255;
+         if (state == Check || state == Listen || state == GateListen ||
+             state == IrqListen || state == DirectListen) {
+@@ -271,12 +285,12 @@ struct PonProbe {
+             if (direct) {
+                 const bool key=read && (latch & kPowerBit);
+                 const bool quiet=read && !down && !key && !io.irqCount() && io.directLive();
+-                if (quiet && ++ticks<7200 && !io.expired(started)) return;
++                if (!timer && quiet && ++ticks<7200 && !io.expired(started)) return;
+                 const unsigned flags=ponDirectClose(io,67);
+                 // A parent interrupt alone cannot authorize clearing another source.
+                 const bool event=key || down;
+                 const bool good=event ? flags==219u : (quiet && flags==91u && !io.pending());
+-                stop(io, !read?Read:0u, 1u | (down?2u:0u) | (key?4u:0u), 0, !good);
++                stop(io, !read?Read:0u, 1u | (down?2u:0u) | (key?4u:0u), 0, !good, false, timer);
+             } else if (!read) stop(io, Read, 1, 0);
+             else if (down || (latch & kPowerBit) || ++ticks >= 7200 || io.expired(started))
+                 stop(io, 0, 1u | (down ? 2u : 0u) | ((latch & kPowerBit) ? 4u : 0u), 0);
+diff --git a/board/gaokun3/patches/armcpu/nap.patch b/board/gaokun3/patches/armcpu/nap.patch
+index b6e9e92..a612495 100644
+--- a/board/gaokun3/patches/armcpu/nap.patch
++++ b/board/gaokun3/patches/armcpu/nap.patch
+@@ -18,7 +18,7 @@
+ +    // Explicit timer or PON trial with a timer backstop. Leave generic platform-sleep behavior alone.
+ +    unsigned nap = 0;
+ +    PE_parse_boot_argn ("gkn", &nap, sizeof (nap));
+-+    if ((nap == 3 || nap == 20) && !sleep && !wakeAfter && gCounterHz == 19200000) {
+++    if ((nap == 3 || nap == 20 || nap == 120) && !sleep && !wakeAfter && gCounterHz == 19200000) {
+ +      sleep = 1;
+ +      wakeAfter = nap;
+ +      gGaokunNap = true;
+@@ -49,7 +49,7 @@
+    volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
+    __asm__ volatile ("msr daifset, #15" ::: "memory");
+    const struct armcpu_sleep_board *board = __atomic_load_n (&gSleepBoard, __ATOMIC_ACQUIRE);
+-+  if (gGaokunNap && gSleepWakeAfterS == 20 && board == nullptr) {
+++  if (gGaokunNap && (gSleepWakeAfterS == 20 || gSleepWakeAfterS == 120) && board == nullptr) {
+ +    board = &gaokunNapBoard;
+ +  }
+    st.phase = 2;
+@@ -61,7 +61,7 @@
+  
+ +extern "C" unsigned gaokun_nap_enabled (void)
+ +{
+-+  return gGaokunNap && gSleepEnabled && (gSleepWakeAfterS == 3 || gSleepWakeAfterS == 20) &&
+++  return gGaokunNap && gSleepEnabled && (gSleepWakeAfterS == 3 || gSleepWakeAfterS == 20 || gSleepWakeAfterS == 120) &&
+ +         !gSleepHvc && gCounterHz == 19200000 && gDist && armcpu_gic_ready &&
+ +         (armcpu_gic_boot[1] & (1u << kVirtualTimerPpi)) &&
+ +         !__atomic_load_n (&gSleepBoard, __ATOMIC_ACQUIRE);
+diff --git a/board/gaokun3/patches/r35/buttons-wake.patch b/board/gaokun3/patches/r35/buttons-wake.patch
+index 2740578..7564064 100644
+--- a/board/gaokun3/patches/r35/buttons-wake.patch
++++ b/board/gaokun3/patches/r35/buttons-wake.patch
+@@ -74,16 +74,18 @@
+          last = confirm;
+          g_btnMask = cur;
+          void (*sink)(void *, uint32_t) = __atomic_load_n(&g_btnSink, __ATOMIC_ACQUIRE);
+-@@ -97,5 +129,8 @@
++@@ -97,5 +129,10 @@
+          }
+        }
+      }
+ +#if GK3_MAIN
+-+    gPonProbe.step(gPonChannel, (last & kReportPower) != 0);
+++    const bool timer = gPonProbe.get()==(PonProbe::Armed|(1u<<16)) &&
+++        gPonProbe.direct && gaokun_nap_timer_returned();
+++    gPonProbe.step(gPonChannel, (last & kReportPower) != 0, timer);
+ +#endif
+    }
+  }
+-@@ -122,6 +157,34 @@
++@@ -122,6 +159,37 @@
+    }
+  }
+  
+@@ -94,11 +96,14 @@
+ +  if (!__atomic_load_n(&gWakeSamples[0], __ATOMIC_ACQUIRE)) return -1;
+ +  return gPonProbe.request(unsigned(mode)) ? 0 : -1;
+ +}
+-+int gaokun_pon_recycle(void);
+-+int gaokun_pon_recycle(void) {
+-+  return gPonProbe.recycle(__atomic_load_n(&gGateResult,__ATOMIC_ACQUIRE),
+-+      __atomic_load_n(&gPonAttached,__ATOMIC_ACQUIRE), &gPonCalls,
+-+      __atomic_load_n(&gPonMaskError,__ATOMIC_ACQUIRE), armcpu_gaokun_wake_lines());
+++int gaokun_pon_recycle(int timer);
+++int gaokun_pon_recycle(int timer) {
+++  const unsigned gate=__atomic_load_n(&gGateResult,__ATOMIC_ACQUIRE);
+++  const unsigned attached=__atomic_load_n(&gPonAttached,__ATOMIC_ACQUIRE);
+++  const unsigned error=__atomic_load_n(&gPonMaskError,__ATOMIC_ACQUIRE);
+++  const auto lines=armcpu_gaokun_wake_lines();
+++  return timer ? gPonProbe.recycleTimer(gate,attached,&gPonCalls,error,lines)
+++               : gPonProbe.recycle(gate,attached,&gPonCalls,error,lines);
+ +}
+ +int gaokun_pon_nap_ready(void);
+ +int gaokun_pon_nap_ready(void) {
+diff --git a/tests/gaokun_pon_host.cpp b/tests/gaokun_pon_host.cpp
+index 851dc88..89f05f3 100644
+--- a/tests/gaokun_pon_host.cpp
++++ b/tests/gaokun_pon_host.cpp
+@@ -189,6 +189,39 @@ int main() {
+             assert(ponWaitOnce(w)==v && w.blocked==1 && w.queued==1 && !w.canceled);
+         }
+     }
++    for (unsigned i=0;i<8;i++) {
++        Fake io; PonProbe p;
++        io.reg[0x15]=io.reg[0x18]=0;
++        assert(p.request(1)); p.step(io,false);
++        assert(p.request(5)); p.step(io,false);
++        assert(!io.masked && io.gate==1);
++        io.timeout=i==1;
++        io.calls=i==2 || i==7;
++        if (i==3 || i==7) io.pic=io.reg[0x18]=128;
++        if (i==4) io.fault=true;
++        if (i==5) io.failRead=io.reads+1;
++        p.step(io,i==6 || i==7,i!=1);
++        constexpr unsigned lines=0xa04708u;
++        assert(io.masked && !io.gate && io.closed==2);
++        if (i) {
++            assert(!p.recycleTimer(91,1,&io.calls,0,lines));
++            assert((p.get()&255)==(i==1?PonProbe::Expired:PonProbe::Failed));
++            continue;
++        }
++        assert(p.get()==(PonProbe::TimerClosed|(25u<<16)) && io.flags==91 && !io.acks);
++        assert(!p.recycle(219,1,&io.calls,0,lines));
++        assert(!p.recycleTimer(219,1,&io.calls,0,lines));
++        assert(!p.recycleTimer(91,0,&io.calls,0,lines));
++        assert(!p.recycleTimer(91,1,&io.calls,1,lines));
++        for (unsigned b : {0u,1u,2u,3u,8u,9u,10u,12u,14u,16u,23u})
++            assert(!p.recycleTimer(91,1,&io.calls,0,lines^(1u<<b)));
++        io.calls=1;
++        assert(!p.recycleTimer(91,1,&io.calls,0,lines) && io.calls==1);
++        io.calls=0;
++        assert(p.recycleTimer(91,1,&io.calls,0,lines) && !p.get());
++        assert(!p.recycleTimer(91,1,&io.calls,0,lines) && p.request(1));
++    }
++    puts("PASS timer closure, masked parent, late event, expiry and fresh preflight");
+     for(unsigned i=0;i<13;++i){
+         Fake io; PonProbe p;
+         io.reg[0x15]=io.reg[0x18]=0;

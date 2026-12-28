@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI80 Gaokun3 26C62 power button preflight
+run-name: CI81 Gaokun3 26C62 timer wake cleanup
 on: workflow_dispatch
 permissions:
   contents: read
@@ -151,6 +151,10 @@ jobs:
           pon_recheck_tree=$(git write-tree)
           test "$pon_recheck_tree" = 101caddf4737306f4f78577e42ad9d0cb7745000
           echo "pon_recheck_tree=$pon_recheck_tree" >> ../sources.txt
+          git apply --index --whitespace=nowarn ../bindings/ci81-timer.patch
+          timer_return_tree=$(git write-tree)
+          test "$timer_return_tree" = 571b447543ad5ad84a85ce74ce2394687844dc24
+          echo "timer_return_tree=$timer_return_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"
