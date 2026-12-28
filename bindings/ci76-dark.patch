@@ -1,0 +1,191 @@
+diff --git a/board/gaokun3/native/GaokunNap.h b/board/gaokun3/native/GaokunNap.h
+index 9f7dbfa..f93a6de 100644
+--- a/board/gaokun3/native/GaokunNap.h
++++ b/board/gaokun3/native/GaokunNap.h
+@@ -17,11 +17,11 @@ class GaokunNap {
+         return now<(UINT64_MAX>>4)-delta ? ((now+delta)<<4)|s : 0;
+     }
+ public:
+-    enum Phase : unsigned { Idle, Prepared, Armed, Queued, Waiting, Rejected, Returned, Expired };
++    enum Phase : unsigned { Idle, Prepared, Armed, Queued, Waiting, Rejected, Returned, Expired, Continuing };
+     unsigned phase(uint64_t now) const {
+         const auto v=load();
+         const unsigned p=v&mask;
+-        return p>=Prepared && p<=Queued && !live(v,now) ? unsigned(Expired) : p;
++        return ((p>=Prepared && p<=Queued) || p==Continuing) && !live(v,now) ? unsigned(Expired) : p;
+     }
+     bool dirty() const { return __atomic_load_n(&dirtyFlag,__ATOMIC_ACQUIRE)!=0; }
+     // Internal NVMe queue 1 has one worker. The separate journal uses FUA.
+@@ -40,17 +40,24 @@ public:
+         return next && !dirty() && (old&mask)==Prepared && live(old,now) && change(old,next);
+     }
+     bool allows(uint64_t now,bool software,bool finalCheck) const {
+-        return software && phase(now)==(finalCheck ? Queued : Armed);
++        const unsigned p=phase(now);
++        return software && (finalCheck ? (p==Queued || p==Continuing) : p==Armed);
+     }
+     bool queue(uint64_t now) {
+         const auto old=load(), next=timed(Queued,now,30000000u);
+         return next && !dirty() && (old&mask)==Armed && live(old,now) && change(old,next);
+     }
++    // Only the gated dark-wake continuation may claim this transition.
++    // Preserve the original deadline. PM may still be flushing writes.
++    bool continueSleep(uint64_t now) {
++        const auto old=load();
++        return (old&mask)==Queued && live(old,now) && change(old,(old&~mask)|Continuing);
++    }
+     // All secondary CPUs are quiesced at this point. No polling or storage
+     // calls with IRQs masked. A failed recheck requests an immediate return.
+     bool enter(uint64_t now,bool idle) {
+         const auto old=load();
+-        if ((old&mask)!=Queued) return false;
++        if ((old&mask)!=Continuing) return false;
+         const bool ok=idle && !dirty() && live(old,now);
+         return change(old,ok?Waiting:Rejected) && ok;
+     }
+diff --git a/board/gaokun3/native/GaokunNvme.cpp b/board/gaokun3/native/GaokunNvme.cpp
+index b59124f..51c5d8c 100644
+--- a/board/gaokun3/native/GaokunNvme.cpp
++++ b/board/gaokun3/native/GaokunNvme.cpp
+@@ -1284,6 +1284,9 @@ extern "C" unsigned gaokun_nap_enabled(void);
+ extern "C" int gaokun_nap_arm(void);
+ extern "C" int gaokun_nap_policy(int software, int finalCheck);
+ extern "C" int gaokun_nap_queue(void);
++extern "C" int gaokun_nap_continue(void);
++extern "C" void gaokun_nap_pm(unsigned error);
++static uint32_t gNapChecks, gNapLastError, gNapContinued;
+ extern "C" int gaokun_nap_enter(void);
+ extern "C" void gaokun_nap_finish(void);
+ extern "C" int gaokun_nap_read(char *,size_t);
+@@ -1311,6 +1314,15 @@ extern "C" int gaokun_nap_policy(int software,int finalCheck) {
+ extern "C" int gaokun_nap_queue(void) {
+     return gaokun_nap_ready() && gSleepIo.drain.idle() && gNap.queue(DrainClock{19200000}.us());
+ }
++extern "C" void gaokun_nap_pm(unsigned error) {
++    __atomic_store_n(&gNapLastError,error,__ATOMIC_RELAXED);
++    __atomic_fetch_add(&gNapChecks,1u,__ATOMIC_RELAXED);
++}
++extern "C" int gaokun_nap_continue(void) {
++    if (!gaokun_nap_ready() || !gNap.continueSleep(DrainClock{19200000}.us())) return 0;
++    __atomic_store_n(&gNapContinued,1u,__ATOMIC_RELEASE);
++    return 1;
++}
+ extern "C" int gaokun_nap_enter(void) {
+     const DrainClock clock{19200000};
+     return gNap.enter(clock.us(),gaokun_nap_ready() && gSleepIo.drain.idle());
+@@ -1319,9 +1331,11 @@ extern "C" void gaokun_nap_finish(void) { gNap.finish(); }
+ extern "C" int gaokun_nap_read(char *text,size_t cap) {
+     const auto &s=armcpu_sleep_stats;
+     const int n=snprintf(text,cap,
+-        "v=1 enabled=%u state=%u dirty=%u idle=%u intid=%u spurious=%u masked=%u",
++        "v=2 enabled=%u state=%u dirty=%u idle=%u intid=%u spurious=%u masked=%u checks=%u err=%u continued=%u",
+         gaokun_nap_enabled(),gNap.phase(DrainClock{19200000}.us()),unsigned(gNap.dirty()),
+-        unsigned(gSleepIo.drain.idle()),s.last_intid,s.spurious,s.masked);
++        unsigned(gSleepIo.drain.idle()),s.last_intid,s.spurious,s.masked,
++        __atomic_load_n(&gNapChecks,__ATOMIC_RELAXED),__atomic_load_n(&gNapLastError,__ATOMIC_RELAXED),
++        __atomic_load_n(&gNapContinued,__ATOMIC_ACQUIRE));
+     return n>0 && size_t(n)<cap ? n+1 : 0;
+ }
+ 
+diff --git a/board/gaokun3/patches/xnu/gaokun-nap.patch b/board/gaokun3/patches/xnu/gaokun-nap.patch
+index fbe498c..995d67f 100644
+--- a/board/gaokun3/patches/xnu/gaokun-nap.patch
++++ b/board/gaokun3/patches/xnu/gaokun-nap.patch
+@@ -1,16 +1,18 @@
+ --- a/iokit/Kernel/IOPMrootDomain.cpp
+ +++ b/iokit/Kernel/IOPMrootDomain.cpp
+-@@ -565,6 +565,9 @@
++@@ -565,6 +565,11 @@
+  
+  static uint32_t         gNoIdleFlag = 0;
+  static uint32_t         gSleepDisabledFlag = 0;
+ +extern "C" unsigned gaokun_nap_enabled(void);
+ +extern "C" int gaokun_nap_policy(int software, int finalCheck);
+ +extern "C" int gaokun_nap_queue(void);
+++extern "C" int gaokun_nap_continue(void);
+++extern "C" void gaokun_nap_pm(unsigned error);
+  static uint32_t         gSwdPanic = 1;
+  static uint32_t         gSwdSleepTimeout = 0;
+  static uint32_t         gSwdWakeTimeout = 0;
+-@@ -3026,7 +3029,11 @@
++@@ -3026,7 +3031,11 @@
+  {
+  	/* Called from both gated and non-gated context */
+  
+@@ -23,7 +25,7 @@
+  		return kIOReturnNotPermitted;
+  	}
+  
+-@@ -7809,7 +7816,11 @@
++@@ -7809,7 +7818,11 @@
+  	// Conditions that prevent idle and demand system sleep.
+  
+  	do {
+@@ -36,3 +38,36 @@
+  			err = kPMConfigPreventSystemSleep;
+  			break;
+  		}
++@@ -7903,6 +7916,9 @@
++ 		}
++ 	}while (false);
++ 
+++	if (options && sleepReason == kIOPMSleepReasonSoftware && gaokun_nap_enabled()) {
+++		gaokun_nap_pm(err);
+++	}
++ 	if (err) {
++ 		DLOG("System sleep prevented by %s\n", getSystemSleepPreventerString(err));
++ 		return false;
++@@ -9345,7 +9361,21 @@
++ 			}
++ 
++ 			if (checkSystemCanSleep(newSleepReason)) {
++-				privateSleepSystem(newSleepReason);
+++				if (!gaokun_nap_enabled()) {
+++					privateSleepSystem(newSleepReason);
+++				} else if (systemDarkWake && darkWakeToSleepASAP &&
+++				    CAP_HIGHEST(kIOPMSystemCapabilityGraphics) &&
+++				    !CAP_CURRENT(kIOPMSystemCapabilityGraphics) &&
+++				    newSleepReason == kIOPMSleepReasonSoftware &&
+++				    fullToDarkReason == newSleepReason && pmPowerStateQueue &&
+++				    gaokun_nap_continue()) {
+++					// This is the second half of the same software request.
+++					// The gated check above includes the options=0 checks.
+++					pmPowerStateQueue->submitPowerEvent(
+++						kPowerEventPolicyStimulus,
+++						(void *) kStimulusDemandSystemSleep,
+++						newSleepReason);
+++				}
++ 			}
++ 		} else { // non-maintenance (network) dark wake
++ 			if (checkSystemCanSleep(kIOPMSleepReasonIdle)) {
+diff --git a/tests/gaokun_nap_host.cpp b/tests/gaokun_nap_host.cpp
+index d52f247..bee144e 100644
+--- a/tests/gaokun_nap_host.cpp
++++ b/tests/gaokun_nap_host.cpp
+@@ -56,6 +56,10 @@ int main() {
+     failed.writeStarted();
+     observed(failed,broken,c,false);
+     assert(failed.dirty() && broken.failed() && !broken.idle() && !failed.arm(c.now));
++    N stale{};
++    assert(!stale.continueSleep(0));
++    assert(stale.prepare(1) && stale.arm(2) && stale.queue(3));
++    assert(!stale.continueSleep(30000003) && !stale.enter(30000003,true));
+     for (int scenario=0;scenario<6;++scenario) {
+         N a{};
+         D io{};
+@@ -70,6 +74,15 @@ int main() {
+         t.join();
+         assert(accepted==1 && !a.allows(5,true,false) && !a.allows(5,false,true));
+         assert(a.allows(5,true,true) && !a.allows(30000004,true,true));
++        assert(!a.enter(6,true));
++        std::atomic<unsigned> forwards{0};
++        auto follow=[&]{ if (a.continueSleep(7)) ++forwards; };
++        std::thread f(follow);
++        follow();
++        f.join();
++        assert(forwards==1 && !a.continueSleep(8) && !a.queue(8));
++        assert(a.allows(8,true,true) && !a.allows(8,true,false) && !a.allows(8,false,true));
++        assert(a.phase(30000003)==N::Continuing && a.phase(30000004)==N::Expired);
+         if (scenario==1 || scenario==5) a.writeStarted();
+         if (scenario==2) io.startLog();
+         if (scenario==3) io.acceptBlock();

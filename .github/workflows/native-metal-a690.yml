@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI75 Gaokun3 26C62 one-shot timed sleep
+run-name: CI76 Gaokun3 26C62 dark wake continuation
 on: workflow_dispatch
 permissions:
   contents: read
@@ -131,6 +131,10 @@ jobs:
           nap_tree=$(git write-tree)
           test "$nap_tree" = 16a66315fe0fd5a1f5efb24194643c5661a4a2f7
           echo "nap_tree=$nap_tree" >> ../sources.txt
+          git apply --index --whitespace=nowarn ../bindings/ci76-dark.patch
+          dark_tree=$(git write-tree)
+          test "$dark_tree" = 3a1dafaccb24c8bc6a07d2977b8c8c7a20118de8
+          echo "dark_tree=$dark_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"
