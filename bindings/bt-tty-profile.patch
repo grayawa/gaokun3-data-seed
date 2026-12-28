@@ -17,3 +17,20 @@ index 1bd0971..3a0f8e9 100644
      if system_keychain:
          os.environ["GK3_SYSTEM_KEYCHAIN"] = "1"
      if iris_vt:
+diff --git a/tools/_lib/kernel_board.py b/tools/_lib/kernel_board.py
+index fbdd4b9..93d9dfc 100644
+--- a/tools/_lib/kernel_board.py
++++ b/tools/_lib/kernel_board.py
+@@ -25,9 +25,9 @@ def kernel_cpp(tree, src, obj, extra):
+         if src.suffix == ".cpp"
+         else "osfmk/DEVELOPMENT/startup.o.json"
+     )
+-    # As in gts8wifi's build-gop-legacy-display-27.py, sysctl_io_number
+-    # requires the target BSD headers and flags, not the osfmk startup TU.
+-    if src.name in ("GaokunBacklightSysctl.c", "qbt_tty.c"):
++    # The sysctl helper and all QBT units include BSD headers. Mixing
++    # sys/systm.h with osfmk startup flags conflicts on copyinstr.
++    if src.name in ("GaokunBacklightSysctl.c", "qbt_core.c", "gk_runtime.c", "qbt_tty.c"):
+         record = base / "bsd/DEVELOPMENT/bsd_init.o.json"
+     r = json.loads(record.read_text().strip().rstrip(","))
+     args = iter(r["arguments"])
