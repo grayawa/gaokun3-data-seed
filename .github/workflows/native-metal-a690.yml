@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI71 Gaokun3 26C62 one-shot PON IRQ delivery
+run-name: CI72 Gaokun3 26C62 direct PON IRQ before polling
 on: workflow_dispatch
 permissions:
   contents: read
@@ -115,6 +115,10 @@ jobs:
           irq_tree=$(git write-tree)
           test "$irq_tree" = b9c69e2c16f3ee78cc128389b617fe3e993db558
           echo "irq_tree=$irq_tree" >> ../sources.txt
+          git apply --index --whitespace=nowarn ../bindings/ci72-direct.patch
+          direct_tree=$(git write-tree)
+          test "$direct_tree" = 379eb4f6b5e12460e76245464a2f5a6ff31ad444
+          echo "direct_tree=$direct_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"

@@ -1,0 +1,378 @@
+diff --git a/board/gaokun3/native/GaokunBacklightSysctl.c b/board/gaokun3/native/GaokunBacklightSysctl.c
+index fc622bf..755cf31 100644
+--- a/board/gaokun3/native/GaokunBacklightSysctl.c
++++ b/board/gaokun3/native/GaokunBacklightSysctl.c
+@@ -73,11 +73,11 @@ static int gaokun_pon_sysctl SYSCTL_HANDLER_ARGS {
+     int value = gaokun_pon_request(0), changed = 0;
+     int rc = sysctl_io_number(req, value, sizeof value, &value, &changed);
+     if (rc || !changed) return rc;
+-    if (value < 1 || value > 4) return EINVAL;
++    if (value < 1 || value > 5) return EINVAL;
+     return gaokun_pon_request(value) ? EBUSY : 0;
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, gaokun_pon, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+-            NULL, 0, gaokun_pon_sysctl, "I", "PON bit 7 check (1), awake observation (2), masked parent (3), or one-shot IRQ (4)");
++            NULL, 0, gaokun_pon_sysctl, "I", "PON bit 7 check (1), awake observation (2), masked parent (3), one-shot IRQ (4), or direct IRQ (5)");
+ 
+ extern int gaokun_wake_read(char *, size_t);
+ static int gaokun_wake_sysctl SYSCTL_HANDLER_ARGS {
+diff --git a/board/gaokun3/native/GaokunPonChannel.inc b/board/gaokun3/native/GaokunPonChannel.inc
+index a427374..c272391 100644
+--- a/board/gaokun3/native/GaokunPonChannel.inc
++++ b/board/gaokun3/native/GaokunPonChannel.inc
+@@ -40,6 +40,7 @@ struct PonChannel {
+         if (!regs) { close(); return PonProbe::Map; }
+         for (unsigned i=0;i<3;++i) __atomic_store_n(&gAccSamples[i],0u,__ATOMIC_RELEASE);
+         __atomic_store_n(&gGateResult,0u,__ATOMIC_RELEASE);
++        __atomic_store_n(&gPonEarly,-1,__ATOMIC_RELEASE);
+         auto *pdc = mapMmio(0x0b220000ULL,0x4000);
+         if (!pdc) { close(); return PonProbe::Map; }
+         auto *base = reinterpret_cast<volatile const uint32_t *>(pdc->getVirtualAddress());
+@@ -98,8 +99,9 @@ struct PonChannel {
+                !__atomic_load_n(&gPonMaskError,__ATOMIC_ACQUIRE);
+     }
+     bool attachMasked() {
+-        if (attached || !parentReady() || pending() || owner[389/32] ||
++        if (!parentReady() || pending() || owner[389/32] ||
+             __atomic_load_n(&gPdcEnabled,__ATOMIC_ACQUIRE)!=0) return false;
++        if (attached) return configured() && !irqCount() && quiet();
+         uint32_t rb=0;
+         if (armcpu_spi_attach(513,false,ponOneShot,nullptr,&rb,nullptr)) return false;
+         attached=true;
+@@ -110,6 +112,25 @@ struct PonChannel {
+         return read(0x10,rt) && !(rt&kPowerBit) && read(0x15,en) && !en &&
+                read(0x18,latch) && !latch && quiet();
+     }
++    bool directReady() const {
++        using namespace gaokun_spmi;
++        if (!configured() || irqCount() || uncertain || !lockEnter()) return false;
++        const uint32_t entry=g_arb.core[kApidMapV5/4+389];
++        const bool ok=(entry & 0x010fff00u)==(0x01000000u | (kPonPpid<<8)) &&
++            !(g_arb.cnfg[kOwnerV5/4+389]&7u) && !owner[389/32] && !pending() && parentReady();
++        lockLeave();
++        return ok;
++    }
++    bool directLive() const {
++        return configured() && parentState()==1 && gateRead()==1 && !pending();
++    }
++    void recordGate(unsigned flags) const {
++        __atomic_store_n(&gGateResult,flags,__ATOMIC_RELEASE);
++    }
++    __attribute__((noinline)) void directWrite(unsigned value) {
++        // This worker is the only writer and holds the channel mapping.
++        gateWrite(value&1u);
++    }
+     bool deliveryReady() const {
+         return configured() && !irqCount() && owner[389/32]==(1u<<(389%32)) &&
+                pending()==kPowerBit && gateRead()==1 && parentState()==2;
+diff --git a/board/gaokun3/native/GaokunPonProbe.h b/board/gaokun3/native/GaokunPonProbe.h
+index 657d3c1..562b2e2 100644
+--- a/board/gaokun3/native/GaokunPonProbe.h
++++ b/board/gaokun3/native/GaokunPonProbe.h
+@@ -42,13 +42,46 @@ template<class IO> static unsigned ponGateSample(IO &io, bool deliver=false) {
+     }
+     return flags;
+ }
++// Mode 5 opens forwarding before the key press. The IRQ masks itself.
++// The worker owns the gate from open to close, including on timeout.
++template<class IO> static unsigned ponDirectClose(IO &io, unsigned flags) {
++    if (!io.setMasked(true)) flags|=32;
++    io.directWrite(0);
++    if (!io.gateRead()) flags|=8;
++    for (unsigned i=0;i<8;i++) {
++        if (!io.parentState()) { flags|=16; break; }
++        if (i!=7) io.settle();
++    }
++    const unsigned calls=io.irqCount();
++    if (calls==1) flags|=128;
++    if (calls>1 || !io.configured() || (flags&24u)!=24u) flags|=32;
++    io.recordGate(flags);
++    return flags;
++}
++template<class IO> static bool ponDirectOpen(IO &io) {
++    if (!io.directReady()) return false;
++    unsigned flags=1;
++    io.directWrite(1);
++    if (io.gateRead()==1) {
++        flags|=2;
++        if (!io.parentState() && !io.pending() && io.setMasked(false)) {
++            flags|=64;
++            if (io.parentState()==1 && !io.irqCount()) {
++                io.recordGate(flags);
++                return true;
++            }
++        }
++    }
++    ponDirectClose(io,flags|32u);
++    return false;
++}
+ struct PonProbe {
+-    enum : unsigned { Idle, Check, Listen, Armed, Checked, Hit, Expired, Failed, GateListen, IrqListen };
++    enum : unsigned { Idle, Check, Listen, Armed, Checked, Hit, Expired, Failed, GateListen, IrqListen, DirectListen };
+     enum : unsigned { Route=1, Parent, Map, Busy, Config, Enable, Verify, Read,
+                       Disable, Clear, Restore, Unexpected, AckRejected, LatchRead,
+                       LatchStuck, GateChanged, Sibling, PicStuck };
+     unsigned status = Idle;
+-    bool gateTest = false, irqTest = false;
++    bool gateTest = false, irqTest = false, direct = false;
+     unsigned ticks = 0;
+     uint64_t started = 0;
+ 
+@@ -59,6 +92,11 @@ struct PonProbe {
+     }
+     bool request(unsigned mode) {
+         unsigned old = get();
++        if (mode==5) {
++            if (old!=(Checked|(25u<<16)) && old!=(Expired|(25u<<16))) return false;
++            return __atomic_compare_exchange_n(&status,&old,unsigned(DirectListen),false,
++                                                __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
++        }
+         if (mode==3 || mode==4) {
+             if (old != (Checked | (25u<<16))) return false;
+             return __atomic_compare_exchange_n(&status,&old,unsigned(mode==4?IrqListen:GateListen),false,
+@@ -70,7 +108,7 @@ struct PonProbe {
+               (mode == Listen && ((old & 255) == Checked || (old & 255) == Expired)))) return false;
+         return __atomic_compare_exchange_n(&status,&old,mode,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+     }
+-    template<class IO> void stop(IO &io, unsigned error, unsigned evidence, unsigned bus) {
++    template<class IO> void stop(IO &io, unsigned error, unsigned evidence, unsigned bus, bool badRoute=false) {
+         // CI67: a fresh latch can disappear when EN_CLR takes effect.
+         // Remember a sole matching PIC bit while that latch is still known.
+         const bool witnessed = !error && (evidence & 4u) &&
+@@ -86,7 +124,7 @@ struct PonProbe {
+         evidence |= 8;
+         // Already masked at the PMIC. Only pulse on a fresh, isolated
+         // debounced press with no enabled siblings. Cleanup still runs.
+-        if (gateTest && witnessed && (evidence & 2u) && !en &&
++        if (gateTest && !direct && witnessed && (evidence & 2u) && !en &&
+             !(latch & ~unsigned(kPowerBit)) && io.pending()==kPowerBit)
+             io.sampleGate(irqTest);
+         // The pre-mask observation alone never authorizes either clear.
+@@ -124,14 +162,17 @@ struct PonProbe {
+         }
+         evidence |= 16;
+         if (error) publish(Failed, error, evidence, bus);
++        else if (badRoute) publish(Failed, Parent, evidence, bus);
+         else if ((get() & 255) == Check)
+             publish((evidence & 6) ? Failed : Checked, (evidence & 6) ? Unexpected : 0, evidence, 0);
+         else publish((evidence & 6) ? Hit : Expired, 0, evidence, 0);
+     }
+     template<class IO> void step(IO &io, bool down) {
+         const unsigned state = get() & 255;
+-        if (state == Check || state == Listen || state == GateListen || state == IrqListen) {
+-            irqTest = state == IrqListen;
++        if (state == Check || state == Listen || state == GateListen ||
++            state == IrqListen || state == DirectListen) {
++            direct = state == DirectListen;
++            irqTest = state == IrqListen || direct;
+             gateTest = state == GateListen || irqTest;
+             unsigned reason = io.open();
+             if (reason) { publish(Failed, reason, 0, 0); return; }
+@@ -153,6 +194,8 @@ struct PonProbe {
+                 else if (!io.read(0x15,en) || !(en & kPowerBit))
+                     stop(io, Verify, 0, 0);
+                 else if (state == Check) stop(io, 0, 1, 0);
++                else if (direct && (en!=kPowerBit || !ponDirectOpen(io)))
++                    stop(io, Parent, 1, 0);
+                 else {
+                     ticks = 0;
+                     started = io.time();
+@@ -163,7 +206,17 @@ struct PonProbe {
+             io.close();
+         } else if (state == Armed) {
+             uint8_t latch;
+-            if (!io.read(0x18,latch)) stop(io, Read, 1, 0);
++            const bool read=io.read(0x18,latch);
++            if (direct) {
++                const bool key=read && (latch & kPowerBit);
++                const bool quiet=read && !down && !key && !io.irqCount() && io.directLive();
++                if (quiet && ++ticks<7200 && !io.expired(started)) return;
++                const unsigned flags=ponDirectClose(io,67);
++                // A parent interrupt alone cannot authorize clearing another source.
++                const bool event=key || down;
++                const bool good=event ? flags==219u : (quiet && flags==91u && !io.pending());
++                stop(io, !read?Read:0u, 1u | (down?2u:0u) | (key?4u:0u), 0, !good);
++            } else if (!read) stop(io, Read, 1, 0);
+             else if (down || (latch & kPowerBit) || ++ticks >= 7200 || io.expired(started))
+                 stop(io, 0, 1u | (down ? 2u : 0u) | ((latch & kPowerBit) ? 4u : 0u), 0);
+             else return;
+diff --git a/board/gaokun3/native/GaokunWake.inc b/board/gaokun3/native/GaokunWake.inc
+index 37e141f..470bbc7 100644
+--- a/board/gaokun3/native/GaokunWake.inc
++++ b/board/gaokun3/native/GaokunWake.inc
+@@ -6,6 +6,7 @@ static int gWakeOwner = -1;
+ // Linux qcom-pdc.c and spmi-pmic-arb.c (SC8280XP v5).
+ static uint32_t gPdcVersion, gAccSamples[3], gGateResult;
+ static unsigned gPonAttached, gPonCalls, gPonMaskError;
++static int gPonEarly=-1;
+ static int gPdcType=-1, gPdcEnabled=-1;
+ static __attribute__((noinline)) void inspectPdc(volatile const uint32_t *base) {
+     const uint32_t v=base[0x1000/4];
+@@ -116,7 +117,7 @@ static int wakeRead(char *s, size_t n) {
+         "v=2 apid=%d owner=%d down=%u up=%u errors=%u boot=%u press=%u release=%u gic=%u"
+         " matches=%u local=%u flags=%u rx=%d ee=%d access=%d pending=%d"
+         " pdc=%u type=%d enabled=%d acc0=%u acc1=%u acc2=%u"
+-        " edge=%u group=%u bootcpu=%u prio=%u gate=%u handler=%u calls=%u maskerr=%u",
++        " edge=%u group=%u bootcpu=%u prio=%u gate=%u handler=%u calls=%u maskerr=%u early=%d",
+         g_ponApid, gWakeOwner, __atomic_load_n(&gWakeDown, __ATOMIC_ACQUIRE),
+         __atomic_load_n(&gWakeUp, __ATOMIC_ACQUIRE), __atomic_load_n(&gWakeErrors, __ATOMIC_ACQUIRE),
+         boot, __atomic_load_n(&gWakeSamples[1], __ATOMIC_ACQUIRE),
+@@ -133,6 +134,7 @@ static int wakeRead(char *s, size_t n) {
+         __atomic_load_n(&gGateResult,__ATOMIC_ACQUIRE),
+         __atomic_load_n(&gPonAttached,__ATOMIC_ACQUIRE),
+         __atomic_load_n(&gPonCalls,__ATOMIC_ACQUIRE),
+-        __atomic_load_n(&gPonMaskError,__ATOMIC_ACQUIRE));
++        __atomic_load_n(&gPonMaskError,__ATOMIC_ACQUIRE),
++        __atomic_load_n(&gPonEarly,__ATOMIC_ACQUIRE));
+     return len > 0 && size_t(len) < n ? len+1 : 0;
+ }
+diff --git a/board/gaokun3/patches/r35/buttons-wake.patch b/board/gaokun3/patches/r35/buttons-wake.patch
+index 98ee564..ed35cd4 100644
+--- a/board/gaokun3/patches/r35/buttons-wake.patch
++++ b/board/gaokun3/patches/r35/buttons-wake.patch
+@@ -11,7 +11,7 @@
+  
+  namespace {
+  
+-@@ -39,6 +43,11 @@
++@@ -39,11 +43,24 @@
+  static uint8_t g_initPon = 0;
+  static uint8_t g_initGpio = 0xff;
+  
+@@ -23,7 +23,20 @@
+  static uint32_t sampleButtons() {
+    uint32_t mask = 0;
+    uint8_t pon = 0, gpio = 0xff;
+-@@ -61,7 +70,11 @@
+++#if GK3_MAIN
+++  const unsigned beforePoll=__atomic_load_n(&gPonCalls,__ATOMIC_ACQUIRE);
+++#endif
++   if (g_ponApid >= 0 && gaokun_spmi::readObs8(g_ponApid, kRegRtSts, &pon) == 0) {
+++#if GK3_MAIN
+++    if ((pon&kPowerBit) && __atomic_load_n(&gPonEarly,__ATOMIC_RELAXED)<0 &&
+++        __atomic_load_n(&gGateResult,__ATOMIC_ACQUIRE)==67u)
+++      __atomic_store_n(&gPonEarly,beforePoll==1?1:0,__ATOMIC_RELEASE);
+++#endif
++     if (pon & kPowerBit) mask |= kReportPower;
++     if (pon & kResinBit) mask |= kReportVolDown;
++   }
++   if (g_volUpApid >= 0 && gaokun_spmi::readObs8(g_volUpApid, kRegRtSts, &gpio) == 0) {
++@@ -61,7 +78,11 @@
+      thread_terminate(current_thread());
+      return;
+    }
+@@ -35,7 +48,7 @@
+    g_volUpApid = gaokun_spmi::findApid(kVolUpGpioPpid);
+    if (g_ponApid >= 0) (void)gaokun_spmi::readObs8(g_ponApid, kRegRtSts, &g_initPon);
+    if (g_volUpApid >= 0) (void)gaokun_spmi::readObs8(g_volUpApid, kRegRtSts, &g_initGpio);
+-@@ -79,6 +92,9 @@
++@@ -79,6 +100,9 @@
+    g_btnStage = 2;
+    uint32_t last = sampleButtons();
+    g_btnMask = last;
+@@ -45,7 +58,7 @@
+  
+    for (;;) {
+      IOSleep(25);
+-@@ -88,6 +104,9 @@
++@@ -88,6 +112,9 @@
+        IOSleep(10);
+        uint32_t confirm = sampleButtons();
+        if (confirm == cur && confirm != last) {
+@@ -55,7 +68,7 @@
+          last = confirm;
+          g_btnMask = cur;
+          void (*sink)(void *, uint32_t) = __atomic_load_n(&g_btnSink, __ATOMIC_ACQUIRE);
+-@@ -97,5 +116,8 @@
++@@ -97,5 +124,8 @@
+          }
+        }
+      }
+@@ -64,7 +77,7 @@
+ +#endif
+    }
+  }
+-@@ -122,6 +144,19 @@
++@@ -122,6 +152,19 @@
+    }
+  }
+  
+diff --git a/tests/gaokun_pon_host.cpp b/tests/gaokun_pon_host.cpp
+index 4839e69..d3c7255 100644
+--- a/tests/gaokun_pon_host.cpp
++++ b/tests/gaokun_pon_host.cpp
+@@ -32,7 +32,27 @@ struct Gate {
+ };
+ struct Fake {
+     bool route=true, attachOk=true, dispatched=false;
+-    unsigned attaches=0;
++    unsigned attaches=0, calls=0, gate=0, flags=0, opens=0, masks=0;
++    bool masked=true, canOpen=true, canEnable=true, fault=false;
++    unsigned irqCount(){ return calls; }
++    bool configured(){ return !fault; }
++    bool directReady(){ return !calls && !pic && masked && !gate && canOpen; }
++    void directWrite(unsigned value) {
++        assert(value<=1 && opened>closed);
++        if (value) {assert(masked && !gate && reg[0x15]==128); ++opens;}
++        else assert(masked);
++        gate=value;
++    }
++    unsigned gateRead(){ return gate; }
++    bool setMasked(bool m) {
++        if (!m) {assert(gate==1 && !pic); if (!canEnable) return false;}
++        else ++masks;
++        masked=m;
++        return true;
++    }
++    unsigned parentState(){return masked ? 0u : 1u;}
++    bool directLive(){return gate && !masked && !pic && !fault;}
++    void recordGate(unsigned f){flags=f;}
+     bool attachMasked(){ ++attaches; return attachOk; }
+     unsigned pulses=0;
+     bool parentReady(){return route;}
+@@ -93,6 +113,45 @@ static void arm(PonProbe &p,Fake &io) {
+     assert((p.get()&255)==PonProbe::Armed && io.reg[0x15]==129);
+ }
+ int main() {
++    for(unsigned i=0;i<13;++i){
++        Fake io; PonProbe p;
++        io.reg[0x15]=io.reg[0x18]=0;
++        assert(!p.request(5) && p.request(1)); p.step(io,false);
++        assert(p.request(5) && !p.request(5) && !p.request(4));
++        io.canOpen=i!=1; io.canEnable=i!=2;
++        if(i==3)io.reg[0x15]=1;
++        p.step(io,false);
++        if (i>=1 && i<=3) {
++            assert((p.get()&255)==PonProbe::Failed && io.masked && !io.gate);
++            assert(io.reg[0x15]==(i==3?1:0) && !io.acks && io.closed==2);
++            continue;
++        }
++        assert((p.get()&255)==PonProbe::Armed && !io.masked && io.gate && io.flags==67);
++        p.step(io,false); assert(!io.masked && io.gate);
++        if (i==4) io.timeout=true;
++        else if(i==5) io.failRead=io.reads+1;
++        else if(i==6) { io.calls=1; io.masked=true; }
++        else if(i==7) io.fault=true;
++        else {
++            io.calls=i==8?0:i==9?2:1;
++            io.masked=io.calls>0;
++            io.pic=i==10?129:128; io.reg[0x18]=128;
++            io.hideOnMask=true;
++        }
++        p.step(io,i==0 || i==8 || i==9 || i==10 || i==12);
++        assert(io.masked && !io.gate && io.masks==1 && io.closed==2);
++        assert(io.reg[0x15]==0 && !io.pulses && !io.dispatched);
++        if(i==0 || i==11 || i==12) {
++            assert(io.flags==219 && io.acks==1 && (p.get()&255)==PonProbe::Hit);
++        } else if(i==4) {
++            assert(io.flags==91 && (p.get()&255)==PonProbe::Expired);
++            assert(p.request(5));
++        } else {
++            assert((p.get()&255)==PonProbe::Failed && !p.request(5));
++            assert(io.acks==unsigned(i==8 || i==9));
++        }
++    }
++    puts("PASS direct IRQ before poll, timeout, failure, missing or double delivery, sibling and cleanup");
+     for (unsigned i=0;i<11;i++) {
+         Gate io;
+         if (i==1) io.permitted=false;
