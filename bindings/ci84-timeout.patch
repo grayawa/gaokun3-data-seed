@@ -1,0 +1,76 @@
+diff --git a/board/gaokun3/native/GaokunBoardHid.cpp b/board/gaokun3/native/GaokunBoardHid.cpp
+index 0ba78132ef4ef304c1ab00e3f82b99291abf0a50..6c87144b4aa80ca7bee761bb9b495ddb4f85ef9f 100644
+--- a/board/gaokun3/native/GaokunBoardHid.cpp
++++ b/board/gaokun3/native/GaokunBoardHid.cpp
+@@ -88,7 +88,7 @@ struct CoverGuard {
+ };
+ uint8_t gInputModeId=0x0a,gSwitchId=0x0b,gConsumerId=0;
+ unsigned ledWrites=0,coverOpens,coverTerms,coverCloses,coverStops;
+-unsigned wakeTicket,wakeQueries,wakeTimeouts,wakeResets,wakeResult,wakeCode;
++unsigned wakeTicket,wakeQueries,wakeTimeouts,wakeResets,wakeResult,wakeCode,wakeBytes;
+ static_assert(WN8030_KEYBOARD_REPORT==9 && WN8030_POINTER_REPORT==8 &&
+               WN8030_TOUCHPAD_FINGERS==3 && WN8030_TOUCHPAD_REPORT==21);
+ void bump(unsigned &v){__atomic_add_fetch(&v,1u,__ATOMIC_RELAXED);}
+@@ -711,6 +711,7 @@ class GaokunCoverIf final:public IOService {
+             uint32_t n=0;
+             bump(wakeQueries);
+             IOReturn rc=control(p,status,data,n,1500);
++            __atomic_store_n(&wakeBytes,n,__ATOMIC_RELEASE);
+             __atomic_store_n(&wakeCode,unsigned(rc),__ATOMIC_RELEASE);
+             const bool same=!get(c->stopping) && !d->isInactive() && !p->isInactive() &&
+                 p->getProvider()==d && get(rxPkts)==packets && fullWake();
+@@ -1035,8 +1036,8 @@ extern "C" void gaokun_hid_stats(char *s,size_t n) {
+ 
+ extern "C" void gaokun_cover_wake_sample(char *s,size_t n) {
+     GaokunCoverIf::checkReturn();
+-    snprintf(s,n,"COVR turn=%u q=%u timeout=%u reset=%u result=%u rc=%x",
+-        get(wakeTicket),get(wakeQueries),get(wakeTimeouts),get(wakeResets),get(wakeResult),get(wakeCode));
++    snprintf(s,n,"COVR turn=%u q=%u timeout=%u reset=%u result=%u rc=%x len=%u",
++        get(wakeTicket),get(wakeQueries),get(wakeTimeouts),get(wakeResets),get(wakeResult),get(wakeCode),get(wakeBytes));
+ }
+ extern "C" void gaokun_cover_drain_stats(char *s,size_t n) {
+     snprintf(s,n,"COVL open=%u term=%u close=%u stop=%u",
+diff --git a/board/gaokun3/native/GaokunCoverWake.h b/board/gaokun3/native/GaokunCoverWake.h
+index 1a34b5e07fb49ffb153bea67ad04994f68ae92cf..6500183cf0ef4d3cef67179289c2066b83f2d6d1 100644
+--- a/board/gaokun3/native/GaokunCoverWake.h
++++ b/board/gaokun3/native/GaokunCoverWake.h
+@@ -12,7 +12,9 @@ public:
+         done=true;
+         if(!current)return Skip;
+         if(!rc && bytes==2)return Healthy;
+-        if(rc!=0xe0004051u || bytes)return Skip; // kIOUSBTransactionTimeout
++        // The interface and device user client report the same stalled
++        // receiver as kIOReturnTimeout and kIOUSBTransactionTimeout.
++        if(bytes || (rc!=0xe00002d6u && rc!=0xe0004051u))return Skip;
+         if(retry)return Reset;
+         retry=true;
+         done=false;
+diff --git a/tests/gaokun_cover_wake_host.cpp b/tests/gaokun_cover_wake_host.cpp
+index dfd739ac28a1db8627b72e11942599073158cf73..df0a8f2f0cf06e9d4437b1e9c57d148d88635e98 100644
+--- a/tests/gaokun_cover_wake_host.cpp
++++ b/tests/gaokun_cover_wake_host.cpp
+@@ -6,12 +6,14 @@
+ int main() {
+     using Wake=GaokunCoverWake;
+     struct Reply { bool current; unsigned rc,bytes; Wake::Action expect; };
+-    constexpr unsigned timeout=0xe0004051u;
++    constexpr unsigned timeout=0xe0004051u, ioTimeout=0xe00002d6u;
+     const Reply replies[]={
+         {true,0,2,Wake::Healthy},{true,0,0,Wake::Skip},{true,0,1,Wake::Skip},
+         {true,timeout,0,Wake::Retry},{true,timeout,1,Wake::Skip},
+         {false,timeout,0,Wake::Skip},{false,0,2,Wake::Skip},
+-        {true,0xe00002ebu,0,Wake::Skip},{true,0xe00002d6u,0,Wake::Skip}
++        {true,0xe00002ebu,0,Wake::Skip},{true,ioTimeout,0,Wake::Retry},
++        {false,ioTimeout,0,Wake::Skip},{true,ioTimeout,1,Wake::Skip},
++        {true,ioTimeout,2,Wake::Skip},{true,0xe00002c0u,0,Wake::Skip}
+     };
+     unsigned pairs=0,resets=0;
+     for(auto a:replies)for(auto b:replies) {
+@@ -24,6 +26,6 @@ int main() {
+         assert(check.observe(true,timeout,0)==Wake::Skip);
+         ++pairs;
+     }
+-    assert(resets==1);
++    assert(resets==4);
+     std::printf("PASS cover wake %u pairs, %u reset\n",pairs,resets);
+ }

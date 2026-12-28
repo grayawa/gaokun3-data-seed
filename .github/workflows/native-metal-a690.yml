@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI83b Gaokun3 26C62 USB cover resume
+run-name: CI84 Gaokun3 26C62 USB cover resume
 on: workflow_dispatch
 permissions:
   contents: read
@@ -163,6 +163,10 @@ jobs:
           cover_wake_tree=$(git write-tree)
           test "$cover_wake_tree" = 36345049352b682bdd005fcd40f342ade5398993
           echo "cover_wake_tree=$cover_wake_tree" >> ../sources.txt
+          git apply --index --whitespace=nowarn ../bindings/ci84-timeout.patch
+          cover_timeout_tree=$(git write-tree)
+          test "$cover_timeout_tree" = 4c129b9f278bf5f089550689bf74d4a8e1c467ec
+          echo "cover_timeout_tree=$cover_timeout_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"
