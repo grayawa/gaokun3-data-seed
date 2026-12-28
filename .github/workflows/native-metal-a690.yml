@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI70 Gaokun3 26C62 inspect PDC 2.4 and masked parent
+run-name: CI71 Gaokun3 26C62 one-shot PON IRQ delivery
 on: workflow_dispatch
 permissions:
   contents: read
@@ -111,6 +111,10 @@ jobs:
           pdc_tree=$(git write-tree)
           test "$pdc_tree" = f4ea335af33910347ec43c33679a41a6d4fe17ed
           echo "pdc_tree=$pdc_tree" >> ../sources.txt
+          git apply --index --whitespace=nowarn ../bindings/ci71-irq.patch
+          irq_tree=$(git write-tree)
+          test "$irq_tree" = b9c69e2c16f3ee78cc128389b617fe3e993db558
+          echo "irq_tree=$irq_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"
