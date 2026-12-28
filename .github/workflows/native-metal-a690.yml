@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI60 Gaokun3 26C62 · PRs 43–50
+run-name: CI60 Gaokun3 26C62 audio HAL
 on: workflow_dispatch
 permissions:
   contents: read
@@ -7,7 +7,7 @@ permissions:
 jobs:
   upstream:
     runs-on: macos-26
-    timeout-minutes: 100
+    timeout-minutes: 20
     defaults:
       run:
         shell: bash
@@ -86,180 +86,51 @@ jobs:
           assert layout["bytes"] == 135967801344
           pathlib.Path(".build/26C62/layout.json").write_text(json.dumps(layout))
           PY
-      - name: Host tools
-        run: |
-          set -euo pipefail
-          for tool in bison ninja llvm pkgconf flex glslang lld dtc meson mtools zstd; do
-            brew list --versions "$tool" >/dev/null || brew install "$tool"
-          done
-          for tool in bison flex lld; do echo "$(brew --prefix "$tool")/bin" >> "$GITHUB_PATH"; done
-          rustup toolchain install 1.98.0 --profile minimal --component rust-src
-          rustc -V
-      - uses: actions/cache/restore@v4
-        id: pins
-        with:
-          key: a0864690-arm64-xcode266-mesa-01
-          path: |
-            port/.build/src
-            port/.build/upstream
-            port/.build/.cache
-            port/.build/build
-      - name: Fetch
-        run: |
-          cd port
-          linux=.build/upstream/gaokun3-linux
-          if [ ! -e "$linux" ]; then
-            git init -q "$linux"
-            git -C "$linux" remote add origin https://github.com/gaokun3/linux.git
-            git -C "$linux" sparse-checkout init --cone
-            git -C "$linux" sparse-checkout set drivers/gpu/drm/msm/adreno
-            git -C "$linux" fetch -q --filter=blob:none --depth=1 origin fc0dc32e1664ed38a7dc94921d571edeb8f6db72
-            git -C "$linux" checkout -q --detach FETCH_HEAD
-          fi
-          make fetch
-          df -h .
-      - name: SLBounce
-        run: cd port && make slbounce
-      - name: Mesa
-        run: cd port && make mesa
-      - uses: actions/cache/save@v4
-        if: steps.pins.outputs.cache-hit != 'true'
-        with:
-          key: a0864690-arm64-xcode266-mesa-01
-          path: |
-            port/.build/src
-            port/.build/upstream
-            port/.build/.cache
-            port/.build/build
-      - name: Rotation shaders
-        id: rotate
-        run: |
-          cd port
-          echo "Align IOSurface test allocation to the host page size"
-          python3 - <<'PY'
-          from pathlib import Path
-          test = Path("tests/nm_rotate_queue.mm")
-          src = test.read_text()
-          mark = "(__bridge NSString *)kIOSurfaceWidth: @(w),"
-          assert src.count(mark) == 1
-          test.write_text(src.replace(mark, "(__bridge NSString *)kIOSurfaceAllocSize: @(((w*bpp+pad)*h+page-1)/page*page),\n        " + mark))
-          PY
-          make local-nm-rotate
-      - name: Reuse signed M71 NativeMetal bundle
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh api repos/grayawa/gaokun3-data-seed/actions/artifacts/17928854806/zip > "$RUNNER_TEMP/m71.zip"
-          cd port
-          python3 ../bindings/pin_m71.py "$RUNNER_TEMP/m71.zip"
-          codesign --verify --strict .build/nm_a690_plugin/NativeAdrenoMetal.bundle
-      - name: Build and package XNU
-        if: success()
-        run: |
-          cd port
-          df -h .
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path("tools/_lib/native_volumes.py")
-          t = p.read_text()
-          before = '        from shared_apfs import build as shared_build'
-          assert t.count(before) == 1
-          t = t.replace(before, '''        import sys
-                  from pathlib import Path
-                  sys.path.insert(0, str(Path.cwd().parent / "bindings"))
-                  from bind_ci import stage
-                  def shared_build(out, cfg):
-                      stage(out, cfg, release.LAYOUT, Path.cwd().parent / "bindings")''')
-          p.write_text(t)
-          PY
-          python3 -B tests/test_board_rtc.py -v
-          python3 -B tests/check_rework.py
-          xcrun clang -arch arm64 -O2 -fblocks -Wall -Wextra -Werror board/gaokun3/bluetooth/BlueTool.c -o ../BlueTool
-          python3 ../bindings/pin_services.py
-          git diff --stat
-          GK3_BT_TTY=1 python3 -B tools/build_kernel.py --system-keychain
-          cp ../BlueTool ../sources.txt .build/native/
-          echo "dd0933e920712cd37b539f02497aebf00e212a11f75488bab7229962740e9e92  .build/native/Desktop.gpuaddon" | shasum -a 256 -c -
-        id: package
-      - name: Validate optional Wi-Fi and OSK selection
-        run: |
-          cd port
-          NATIVE_METAL_A690_DESKTOP=1 PYTHONPATH=tools/_lib python3 - <<'PY'
-          from pathlib import Path
-          import json, hashlib, shutil
-          import device_package as package
-          folder = package.OUT / (package.OUT / 'candidate-system-keychain').read_text().strip()
-          bound = package.service_trust(folder, {'gaokun-wifi':'5','gaokun-osk':'1'})
-          assert bound.name == 'Wifi.trustcache'
-          for name, digest in {
-              'gaokun-osk': 'b41dbd6850d5b1f8b3a214304b5d971fc8a7156e541c98846f4c8e5505a165d6',
-              'unixnu-absentd': 'e94b15899b397a1ffa5228d5b0ca46b322d0a062d788e7861afe60ab9efd6021',
-              'unixnu-wpa_supplicant': '021f5d9c529c519aa66d555e27efd32093fda0a0e914474ede3f09729e0f642f',
-              'org.gaokun3.osk.plist': 'c7d77ec64801364fabb9bc2f9be93293cff0583df1a7212484c8c5e7cc5b7897',
-              'gaokun-wpa.conf': 'e9c9e9cbef32ebce39046df848cfeb29ac00e96511b31c422d47763a5312532f',
-              'org.gaokun3.wifi.supplicant.plist': '4278953e5e1a2e1ddb4308870082eb0a52b0adda7f992b61a4ed2749987b85e7',
-          }.items():
-              assert hashlib.sha256((folder / name).read_bytes()).hexdigest() == digest, name
-              print('Verified existing Data service', name, digest)
-          report = json.loads((folder / 'kernel.json').read_bytes())
-          native = Path(report['native'])
-          assert hashlib.sha256(native.read_bytes()).hexdigest() == report['inputs']['native_sha256']
-          import subprocess
-          symbols = set(line.split()[-1] for line in subprocess.check_output(
-              ['xcrun','nm','-U',str(native)], text=True).splitlines() if line.strip())
-          for symbol in ('_gaokun_rtc_stats','_qbt_transport_init','_native_aks_call_detail','_native_aks_per_user_not_found','_native_aks_soft_screen_lock'):
-              assert symbol in symbols, symbol
-              print('Verified kernel symbol', symbol)
-          shutil.copyfile(native, folder / 'mach.kernel')
-          print("Service trust verified", bound.name, hashlib.sha256(bound.read_bytes()).hexdigest())
-          PY
-          grep -c '^.set ' .build/native/*/StorageAddresses.S
-          find .build/gaokun3/gaokun3 -name OriginalUsbXhciABI.h -exec shasum -a 256 {} \;
-      - name: Collect build status
-        if: always()
-        run: |
-          df -h .
-          cd port
-          git status --short | head -40
-          du -sh .build/* || true
-          find .build -name 'kernel*.macho' -o -name 'kernel.json' -o -name '*.gpuaddon' | head -40
-          for log in .build/gaokun3/gaokun3/*/*/logs/*.log; do
-            if test -f "$log"; then echo "$log"; grep -E 'error:|undefined symbols|Undefined symbols|Error:' "$log" | cut -c1-330 | tail -24 || true; tail -18 "$log" | cut -c1-280; fi
-          done
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: package-diagnostics
-          retention-days: 1
-          include-hidden-files: true
-          if-no-files-found: ignore
-          path: |
-            port/.build/native/*/kernel.json
-            port/.build/native/*/device.json
-            port/.build/native/*/StorageAddresses.S
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
-        with:
-          name: upstream-build
-          retention-days: 3
-          include-hidden-files: true
-          if-no-files-found: error
-          path: |
-            port/.build/native/packages
-            port/.build/native/*/kernel.json
-            port/.build/native/*/kernel.map.json
-            port/.build/native/*/device.json
-            port/.build/native/*/StorageAddresses.S
-            port/.build/gaokun3/gaokun3/*/*/tree/build/gaokun3/OriginalUsbXhciABI.h
-            port/.build/native/*/Wifi.trustcache
-            port/.build/native/*/Keyboard.trustcache
-            port/.build/native/*/Release.trustcache
-            port/.build/native/*/mach.kernel
-            port/.build/native/candidate-system-keychain
-            port/.build/native/BlueTool
-            port/.build/native/sources.txt
-            port/.build/native/Desktop.gpuaddon
-            port/.build/nm_a690_plugin/bundle-receipt.json
-            port/.build/efi/slbounce/Gaokun3SlBounce.efi
 
+      - name: Fetch pinned audio sources
+        working-directory: port
+        run: |
+          set -euo pipefail
+          python3 -B tools/fetch.py --audio-hal
+          python3 -B tools/fetch.py --audio-mic
+          PYTHONPATH=tools/_lib python3 -B - <<'PY'
+          from paths import kernel_src_pins
+          from stack import ensure_source
+          pins = kernel_src_pins()
+          for name in ["UniXNU/UniXNU","UniXNU/UniXNU-sheng","grayawa/Gaokun3-UniXNU"]:
+              ensure_source(name, pins[name])
+          PY
+          git -C .build/src/UniXNU submodule update --init --depth=1 -- kits/ArmSmmu4K
+          ln -s src/UniXNU/kits .build/kits
+      - name: Run ADSP and microphone host tests
+        working-directory: port
+        run: |
+          set -euo pipefail
+          python3 -B tests/check_adsp.py
+          python3 -B tests/check_mic.py
+      - name: Build and verify speaker and microphone plug-ins
+        working-directory: port
+        run: |
+          set -euo pipefail
+          python3 -B tools/build_audio_hal.py
+          python3 -B tools/build_audio_hal.py --microphone
+          mkdir -p ../audio
+          for pair in audio-hal:GaokunAudio mic-hal:GaokunMic; do
+            kind=${pair%:*}
+            driver=${pair#*:}
+            cp -R .build/"$kind"/*/"$driver.driver" ../audio/
+            cp .build/"$kind"/*/receipt.json ../audio/"$driver.json"
+            codesign --verify --strict "../audio/$driver.driver"
+            xcrun lipo "../audio/$driver.driver/Contents/MacOS/$driver" -verify_arch arm64e
+          done
+          cp ../sources.txt ../audio/
+          cd ../audio
+          find . -type f | sort | xargs shasum -a 256 > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          tar -czf ../ci60-audio.tar.gz GaokunAudio.driver GaokunMic.driver *.json sources.txt SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci60-audio
+          path: ci60-audio.tar.gz
+          retention-days: 3
+          if-no-files-found: error
