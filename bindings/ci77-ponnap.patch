@@ -1,0 +1,192 @@
+diff --git a/board/gaokun3/native/GaokunNvme.cpp b/board/gaokun3/native/GaokunNvme.cpp
+index 51c5d8c..30d07e0 100644
+--- a/board/gaokun3/native/GaokunNvme.cpp
++++ b/board/gaokun3/native/GaokunNvme.cpp
+@@ -1280,6 +1280,8 @@ bool deferPeriodicLog() {
+ } // namespace
+ 
+ extern "C" int gaokun_pon_request(int);
++extern "C" int gaokun_pon_nap_ready(void);
++extern "C" unsigned gaokun_nap_seconds(void);
+ extern "C" unsigned gaokun_nap_enabled(void);
+ extern "C" int gaokun_nap_arm(void);
+ extern "C" int gaokun_nap_policy(int software, int finalCheck);
+@@ -1295,7 +1297,8 @@ static bool gaokun_nap_ready() {
+     const auto &s=armcpu_sleep_stats;
+     return gaokun_nap_enabled() && arm64_platform_sleep_hook &&
+         armcpu_smp_conduit==1 && armcpu_smp_running==7 && armcpu_cpu_init_completed &&
+-        !gaokun_pon_request(0) && !s.entries && !s.unarmed && !s.cpu_off_failures && !s.phase &&
++        (gaokun_nap_seconds()==20 ? gaokun_pon_nap_ready() : !gaokun_pon_request(0)) &&
++        !s.entries && !s.unarmed && !s.cpu_off_failures && !s.phase &&
+         DrainClock{19200000}.ready() && !gSleepIo.drain.failed();
+ }
+ 
+@@ -1331,11 +1334,11 @@ extern "C" void gaokun_nap_finish(void) { gNap.finish(); }
+ extern "C" int gaokun_nap_read(char *text,size_t cap) {
+     const auto &s=armcpu_sleep_stats;
+     const int n=snprintf(text,cap,
+-        "v=2 enabled=%u state=%u dirty=%u idle=%u intid=%u spurious=%u masked=%u checks=%u err=%u continued=%u",
++        "v=2 enabled=%u state=%u dirty=%u idle=%u intid=%u spurious=%u masked=%u checks=%u err=%u continued=%u seconds=%u",
+         gaokun_nap_enabled(),gNap.phase(DrainClock{19200000}.us()),unsigned(gNap.dirty()),
+         unsigned(gSleepIo.drain.idle()),s.last_intid,s.spurious,s.masked,
+         __atomic_load_n(&gNapChecks,__ATOMIC_RELAXED),__atomic_load_n(&gNapLastError,__ATOMIC_RELAXED),
+-        __atomic_load_n(&gNapContinued,__ATOMIC_ACQUIRE));
++        __atomic_load_n(&gNapContinued,__ATOMIC_ACQUIRE),gaokun_nap_seconds());
+     return n>0 && size_t(n)<cap ? n+1 : 0;
+ }
+ 
+diff --git a/board/gaokun3/native/GaokunPonProbe.h b/board/gaokun3/native/GaokunPonProbe.h
+index 8d5c77a..a0e3d92 100644
+--- a/board/gaokun3/native/GaokunPonProbe.h
++++ b/board/gaokun3/native/GaokunPonProbe.h
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// Awake-only PMK8280 PON test. The existing button thread owns this state.
++// PMK8280 PON test. The existing button thread owns this state.
+ // Mode 3 observes the masked parent. Mode 4 dispatches one pending IRQ.
+ // No PDC changes. Always mask again, even if peripheral delivery is late.
+ template<class IO> static unsigned ponDeliver(IO &io) {
+@@ -102,6 +102,14 @@ struct PonProbe {
+     void publish(unsigned phase, unsigned error, unsigned evidence, unsigned bus) {
+         __atomic_store_n(&status, phase | (error<<8) | (evidence<<16) | (bus<<24), __ATOMIC_RELEASE);
+     }
++    // Mode 5 is the only mode that publishes gate 67 while armed.
++    // Require boot timer, level SPI 513 enabled on CPU0, priority 0xa0,
++    // handler present, neither active nor pending. Ignore unrelated EC bits.
++    bool napReady(unsigned gate,unsigned attached,unsigned calls,unsigned maskError,
++                  uint32_t lines) const {
++        return get()==(Armed|(1u<<16)) && gate==67 && attached==1 && !calls &&
++               !maskError && (lines&0xff570fu)==0xa04709u;
++    }
+     bool request(unsigned mode) {
+         unsigned old = get();
+         if (mode==5) {
+diff --git a/board/gaokun3/patches/armcpu/nap.patch b/board/gaokun3/patches/armcpu/nap.patch
+index b3a65ac..b6e9e92 100644
+--- a/board/gaokun3/patches/armcpu/nap.patch
++++ b/board/gaokun3/patches/armcpu/nap.patch
+@@ -15,28 +15,63 @@
+      PE_parse_boot_argn ("platform-sleep", &sleep, sizeof (sleep));
+      unsigned wakeAfter = 0;
+      PE_parse_boot_argn ("platform-sleep-wake-after", &wakeAfter, sizeof (wakeAfter));
+-+    // Explicit timer-only trial. Leave generic platform-sleep behavior alone.
+++    // Explicit timer or PON trial with a timer backstop. Leave generic platform-sleep behavior alone.
+ +    unsigned nap = 0;
+ +    PE_parse_boot_argn ("gkn", &nap, sizeof (nap));
+-+    if (nap == 3 && !sleep && !wakeAfter && gCounterHz == 19200000) {
+++    if ((nap == 3 || nap == 20) && !sleep && !wakeAfter && gCounterHz == 19200000) {
+ +      sleep = 1;
+-+      wakeAfter = 3;
+++      wakeAfter = nap;
+ +      gGaokunNap = true;
+ +    }
+      gSleepWakeAfterS = wakeAfter;
+      if (sleep == 1 && &arm64_platform_sleep_hook && !skipGic && psciConduit (&gSleepHvc)) {
+        gSleepEnabled = true;
+-@@ -1282,11 +1294,26 @@
++@@ -1177,6 +1189,18 @@
++   if (id < 1020) { __asm__ volatile ("msr icc_eoir1_el1, %0\n\tisb" :: "r" (id) : "memory"); }
++ }
++ 
+++static int gaokunNapWake (uint32_t intid)
+++{
+++  // Only the worker may touch SPMI. Leave the level pending until its
+++  // one-shot handler runs after resume. Confirm the latch in the worker.
+++  return intid == 513;
+++}
+++
+++static const uint32_t gaokunNapLines[] = {513};
+++static const struct armcpu_sleep_board gaokunNapBoard = {
+++  nullptr, gaokunNapWake, nullptr, gaokunNapLines, 1, nullptr, 0
+++};
+++
++ // The boot core, interrupts masked: only the board's enabled wake sources stay on at the distributor, and the CPU interface's Group 1 is
++ // on so that WFI ends on a pending one. A wake source the board accepts stays pending for its driver to take after the wake; every other
++ // interrupt is acknowledged and ended, and a line that keeps firing after the board turned it down (ARMCPU_SLEEP_STORM_LIMIT times in a
++@@ -1188,6 +1212,9 @@
++   volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
++   __asm__ volatile ("msr daifset, #15" ::: "memory");
++   const struct armcpu_sleep_board *board = __atomic_load_n (&gSleepBoard, __ATOMIC_ACQUIRE);
+++  if (gGaokunNap && gSleepWakeAfterS == 20 && board == nullptr) {
+++    board = &gaokunNapBoard;
+++  }
++   st.phase = 2;
++   if (gDist == 0) {
++     st.unarmed = st.unarmed + 1;
++@@ -1282,11 +1309,32 @@
+    st.phase = 5;
+  }
+  
+ +extern "C" unsigned gaokun_nap_enabled (void)
+ +{
+-+  return gGaokunNap && gSleepEnabled && gSleepWakeAfterS == 3 &&
+++  return gGaokunNap && gSleepEnabled && (gSleepWakeAfterS == 3 || gSleepWakeAfterS == 20) &&
+ +         !gSleepHvc && gCounterHz == 19200000 && gDist && armcpu_gic_ready &&
+ +         (armcpu_gic_boot[1] & (1u << kVirtualTimerPpi)) &&
+ +         !__atomic_load_n (&gSleepBoard, __ATOMIC_ACQUIRE);
+ +}
+++
+++extern "C" unsigned gaokun_nap_seconds (void);
+++extern "C" unsigned gaokun_nap_seconds (void)
+++{
+++  return gGaokunNap ? gSleepWakeAfterS : 0;
+++}
+ +
+  static void armcpuPlatformSleep (boolean_t bootCpu)
+  {
+diff --git a/board/gaokun3/patches/r35/buttons-wake.patch b/board/gaokun3/patches/r35/buttons-wake.patch
+index 289ef89..1c262ab 100644
+--- a/board/gaokun3/patches/r35/buttons-wake.patch
++++ b/board/gaokun3/patches/r35/buttons-wake.patch
+@@ -83,7 +83,7 @@
+ +#endif
+    }
+  }
+-@@ -122,6 +157,19 @@
++@@ -122,6 +157,28 @@
+    }
+  }
+  
+@@ -94,6 +94,15 @@
+ +  if (!__atomic_load_n(&gWakeSamples[0], __ATOMIC_ACQUIRE)) return -1;
+ +  return gPonProbe.request(unsigned(mode)) ? 0 : -1;
+ +}
+++int gaokun_pon_nap_ready(void);
+++int gaokun_pon_nap_ready(void) {
+++  if (gPonProbe.get() != (PonProbe::Armed|(1u<<16))) return 0;
+++  const uint32_t lines=armcpu_gaokun_wake_lines();
+++  return gPonProbe.napReady(__atomic_load_n(&gGateResult,__ATOMIC_ACQUIRE),
+++      __atomic_load_n(&gPonAttached,__ATOMIC_ACQUIRE),
+++      __atomic_load_n(&gPonCalls,__ATOMIC_ACQUIRE),
+++      __atomic_load_n(&gPonMaskError,__ATOMIC_ACQUIRE),lines);
+++}
+ +int gaokun_wake_read(char *s, size_t n);
+ +int gaokun_wake_read(char *s, size_t n) {
+ +  return wakeRead(s, n);
+diff --git a/tests/gaokun_pon_host.cpp b/tests/gaokun_pon_host.cpp
+index ae81ab7..02f5bc9 100644
+--- a/tests/gaokun_pon_host.cpp
++++ b/tests/gaokun_pon_host.cpp
+@@ -122,6 +122,22 @@ struct WaitMock {
+     PonWait block() { assert(queued && !canceled); ++blocked; return result; }
+ };
+ int main() {
++    {
++        PonProbe p;
++        constexpr unsigned live=0xa04f09u;
++        assert(!p.napReady(67,1,0,0,live));
++        p.publish(PonProbe::Armed,0,1,0);
++        assert(p.napReady(67,1,0,0,live));
++        assert(p.napReady(67,1,0,0,live|0x20f0u));
++        for (unsigned i=0;i<24;++i)
++            if ((1u<<i)&0xff570fu) assert(!p.napReady(67,1,0,0,live^(1u<<i)));
++        assert(!p.napReady(67,0,0,0,live));
++        assert(!p.napReady(67,1,1,0,live));
++        assert(!p.napReady(67,1,0,1,live));
++        for (unsigned gate : {0u,1u,3u,91u,219u}) assert(!p.napReady(gate,1,0,0,live));
++        p.publish(PonProbe::Hit,0,127,0);
++        assert(!p.napReady(67,1,0,0,live));
++    }
+     {
+         WaitMock before; before.calls=1;
+         assert(ponWaitOnce(before)==PonRace && !before.queued);
