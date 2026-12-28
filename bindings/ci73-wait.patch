@@ -1,0 +1,241 @@
+diff --git a/board/gaokun3/native/GaokunBacklightSysctl.c b/board/gaokun3/native/GaokunBacklightSysctl.c
+index 755cf31..25b2e62 100644
+--- a/board/gaokun3/native/GaokunBacklightSysctl.c
++++ b/board/gaokun3/native/GaokunBacklightSysctl.c
+@@ -83,7 +83,7 @@ extern int gaokun_wake_read(char *, size_t);
+ static int gaokun_wake_sysctl SYSCTL_HANDLER_ARGS {
+ #pragma unused(oidp, arg1, arg2)
+     if (req->newptr || kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+-    char text[384];
++    char text[512];
+     int n = gaokun_wake_read(text, sizeof(text));
+     return gaokun_snapshot_out(req, text, sizeof(text), n);
+ }
+diff --git a/board/gaokun3/native/GaokunPonChannel.inc b/board/gaokun3/native/GaokunPonChannel.inc
+index c272391..70d064b 100644
+--- a/board/gaokun3/native/GaokunPonChannel.inc
++++ b/board/gaokun3/native/GaokunPonChannel.inc
+@@ -4,11 +4,16 @@
+ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
+ extern "C" int armcpu_spi_mask(uint32_t, bool);
+ 
+-// ArmCpu owns the route until shutdown. No SPMI calls, logging or locks in IRQ.
++// The event address is permanent. No SPMI calls, allocation or logging in IRQ.
++static event_t ponEvent() { return reinterpret_cast<event_t>(&gPonCalls); }
+ static void ponOneShot(void *) {
+     if (armcpu_spi_mask(513,true))
+         __atomic_store_n(&gPonMaskError,1u,__ATOMIC_RELEASE);
+-    __atomic_fetch_add(&gPonCalls,1u,__ATOMIC_RELEASE);
++    const bool notify=__atomic_load_n(&gGateResult,__ATOMIC_ACQUIRE)==67u;
++    if (!__atomic_fetch_add(&gPonCalls,1u,__ATOMIC_RELEASE) && notify) {
++        const int rc=thread_wakeup_one(ponEvent());
++        __atomic_store_n(&gPonNotify,rc,__ATOMIC_RELEASE);
++    }
+ }
+ 
+ struct PonChannel {
+@@ -41,6 +46,8 @@ struct PonChannel {
+         for (unsigned i=0;i<3;++i) __atomic_store_n(&gAccSamples[i],0u,__ATOMIC_RELEASE);
+         __atomic_store_n(&gGateResult,0u,__ATOMIC_RELEASE);
+         __atomic_store_n(&gPonEarly,-1,__ATOMIC_RELEASE);
++        for (auto &v : gPonWaits) __atomic_store_n(&v,0u,__ATOMIC_RELEASE);
++        __atomic_store_n(&gPonNotify,-1,__ATOMIC_RELEASE);
+         auto *pdc = mapMmio(0x0b220000ULL,0x4000);
+         if (!pdc) { close(); return PonProbe::Map; }
+         auto *base = reinterpret_cast<volatile const uint32_t *>(pdc->getVirtualAddress());
+@@ -212,3 +219,26 @@ struct PonChannel {
+ };
+ static PonChannel gPonChannel;
+ static PonProbe gPonProbe;
++
++struct PonButtonWait {
++    bool signaled() const { return gPonChannel.irqCount()!=0; }
++    bool beginWait() const {
++        return assert_wait_timeout(ponEvent(),THREAD_UNINT,25,kMillisecondScale)==THREAD_WAITING;
++    }
++    void cancel() const { clear_wait(current_thread(),THREAD_AWAKENED); }
++    PonWait block() const {
++        const auto result=thread_block(THREAD_CONTINUE_NULL);
++        if (result==THREAD_TIMED_OUT) return PonTick;
++        return result==THREAD_AWAKENED && signaled() ? PonWoken : PonWaitError;
++    }
++};
++static __attribute__((noinline)) void ponButtonDelay() {
++    if ((gPonProbe.get()&255)!=PonProbe::Armed || !gPonProbe.direct) {
++        IOSleep(25);
++        return;
++    }
++    PonButtonWait wait;
++    const auto result=ponWaitOnce(wait);
++    __atomic_fetch_add(&gPonWaits[result],1u,__ATOMIC_RELEASE);
++    if (result==PonWaitError) IOSleep(25);
++}
+diff --git a/board/gaokun3/native/GaokunPonProbe.h b/board/gaokun3/native/GaokunPonProbe.h
+index 562b2e2..8d5c77a 100644
+--- a/board/gaokun3/native/GaokunPonProbe.h
++++ b/board/gaokun3/native/GaokunPonProbe.h
+@@ -75,6 +75,18 @@ template<class IO> static bool ponDirectOpen(IO &io) {
+     ponDirectClose(io,flags|32u);
+     return false;
+ }
++// Only mode 5 replaces the normal button delay. Enqueue before the second
++// check so an IRQ arriving before thread_block cannot be lost.
++enum PonWait { PonTick, PonWoken, PonRace, PonWaitError };
++template<class Wait> static PonWait ponWaitOnce(Wait &wait) {
++    if (wait.signaled()) return PonRace;
++    if (!wait.beginWait()) return PonWaitError;
++    if (wait.signaled()) {
++        wait.cancel();
++        return PonRace;
++    }
++    return wait.block();
++}
+ struct PonProbe {
+     enum : unsigned { Idle, Check, Listen, Armed, Checked, Hit, Expired, Failed, GateListen, IrqListen, DirectListen };
+     enum : unsigned { Route=1, Parent, Map, Busy, Config, Enable, Verify, Read,
+diff --git a/board/gaokun3/native/GaokunWake.inc b/board/gaokun3/native/GaokunWake.inc
+index 470bbc7..e56e9f3 100644
+--- a/board/gaokun3/native/GaokunWake.inc
++++ b/board/gaokun3/native/GaokunWake.inc
+@@ -7,6 +7,8 @@ static int gWakeOwner = -1;
+ static uint32_t gPdcVersion, gAccSamples[3], gGateResult;
+ static unsigned gPonAttached, gPonCalls, gPonMaskError;
+ static int gPonEarly=-1;
++static unsigned gPonWaits[4];
++static int gPonNotify=-1;
+ static int gPdcType=-1, gPdcEnabled=-1;
+ static __attribute__((noinline)) void inspectPdc(volatile const uint32_t *base) {
+     const uint32_t v=base[0x1000/4];
+@@ -117,7 +119,7 @@ static int wakeRead(char *s, size_t n) {
+         "v=2 apid=%d owner=%d down=%u up=%u errors=%u boot=%u press=%u release=%u gic=%u"
+         " matches=%u local=%u flags=%u rx=%d ee=%d access=%d pending=%d"
+         " pdc=%u type=%d enabled=%d acc0=%u acc1=%u acc2=%u"
+-        " edge=%u group=%u bootcpu=%u prio=%u gate=%u handler=%u calls=%u maskerr=%u early=%d",
++        " edge=%u group=%u bootcpu=%u prio=%u gate=%u handler=%u calls=%u maskerr=%u early=%d ticks=%u woke=%u raced=%u waiterr=%u notify=%d",
+         g_ponApid, gWakeOwner, __atomic_load_n(&gWakeDown, __ATOMIC_ACQUIRE),
+         __atomic_load_n(&gWakeUp, __ATOMIC_ACQUIRE), __atomic_load_n(&gWakeErrors, __ATOMIC_ACQUIRE),
+         boot, __atomic_load_n(&gWakeSamples[1], __ATOMIC_ACQUIRE),
+@@ -135,6 +137,11 @@ static int wakeRead(char *s, size_t n) {
+         __atomic_load_n(&gPonAttached,__ATOMIC_ACQUIRE),
+         __atomic_load_n(&gPonCalls,__ATOMIC_ACQUIRE),
+         __atomic_load_n(&gPonMaskError,__ATOMIC_ACQUIRE),
+-        __atomic_load_n(&gPonEarly,__ATOMIC_ACQUIRE));
++        __atomic_load_n(&gPonEarly,__ATOMIC_ACQUIRE),
++        __atomic_load_n(&gPonWaits[0],__ATOMIC_ACQUIRE),
++        __atomic_load_n(&gPonWaits[1],__ATOMIC_ACQUIRE),
++        __atomic_load_n(&gPonWaits[2],__ATOMIC_ACQUIRE),
++        __atomic_load_n(&gPonWaits[3],__ATOMIC_ACQUIRE),
++        __atomic_load_n(&gPonNotify,__ATOMIC_ACQUIRE));
+     return len > 0 && size_t(len) < n ? len+1 : 0;
+ }
+diff --git a/board/gaokun3/patches/r35/buttons-wake.patch b/board/gaokun3/patches/r35/buttons-wake.patch
+index ed35cd4..289ef89 100644
+--- a/board/gaokun3/patches/r35/buttons-wake.patch
++++ b/board/gaokun3/patches/r35/buttons-wake.patch
+@@ -1,17 +1,18 @@
+ --- a/GaokunButtons.cpp
+ +++ b/GaokunButtons.cpp
+-@@ -14,6 +14,10 @@
++@@ -14,6 +14,11 @@
+  #include <pexpert/pexpert.h>
+  
+  extern "C" bool gaokun_button_hid(void);
+ +
+ +#if GK3_MAIN
+++#include <kern/clock.h>
+ +extern "C" uint32_t armcpu_gaokun_wake_lines(void);
+ +#endif
+  
+  namespace {
+  
+-@@ -39,11 +43,24 @@
++@@ -39,10 +44,23 @@
+  static uint8_t g_initPon = 0;
+  static uint8_t g_initGpio = 0xff;
+  
+@@ -35,8 +36,7 @@
+      if (pon & kPowerBit) mask |= kReportPower;
+      if (pon & kResinBit) mask |= kReportVolDown;
+    }
+-   if (g_volUpApid >= 0 && gaokun_spmi::readObs8(g_volUpApid, kRegRtSts, &gpio) == 0) {
+-@@ -61,7 +78,11 @@
++@@ -61,7 +79,11 @@
+      thread_terminate(current_thread());
+      return;
+    }
+@@ -48,7 +48,7 @@
+    g_volUpApid = gaokun_spmi::findApid(kVolUpGpioPpid);
+    if (g_ponApid >= 0) (void)gaokun_spmi::readObs8(g_ponApid, kRegRtSts, &g_initPon);
+    if (g_volUpApid >= 0) (void)gaokun_spmi::readObs8(g_volUpApid, kRegRtSts, &g_initGpio);
+-@@ -79,6 +100,9 @@
++@@ -79,15 +101,25 @@
+    g_btnStage = 2;
+    uint32_t last = sampleButtons();
+    g_btnMask = last;
+@@ -57,8 +57,14 @@
+ +#endif
+  
+    for (;;) {
+++#if GK3_MAIN
+++    ponButtonDelay();
+++#else
+      IOSleep(25);
+-@@ -88,6 +112,9 @@
+++#endif
++     uint32_t cur = sampleButtons();
++     if (cur != last) {
++       // Simple 10 ms debounce confirmation
+        IOSleep(10);
+        uint32_t confirm = sampleButtons();
+        if (confirm == cur && confirm != last) {
+@@ -68,7 +74,7 @@
+          last = confirm;
+          g_btnMask = cur;
+          void (*sink)(void *, uint32_t) = __atomic_load_n(&g_btnSink, __ATOMIC_ACQUIRE);
+-@@ -97,5 +124,8 @@
++@@ -97,5 +129,8 @@
+          }
+        }
+      }
+@@ -77,7 +83,7 @@
+ +#endif
+    }
+  }
+-@@ -122,6 +152,19 @@
++@@ -122,6 +157,19 @@
+    }
+  }
+  
+diff --git a/tests/gaokun_pon_host.cpp b/tests/gaokun_pon_host.cpp
+index d3c7255..ae81ab7 100644
+--- a/tests/gaokun_pon_host.cpp
++++ b/tests/gaokun_pon_host.cpp
+@@ -112,7 +112,28 @@ static void arm(PonProbe &p,Fake &io) {
+     p.step(io,false);
+     assert((p.get()&255)==PonProbe::Armed && io.reg[0x15]==129);
+ }
++struct WaitMock {
++    unsigned calls=0, queued=0, canceled=0, blocked=0;
++    bool refuse=false, during=false;
++    PonWait result=PonTick;
++    bool signaled() { return calls!=0; }
++    bool beginWait() { ++queued; if (during) ++calls; return !refuse; }
++    void cancel() { assert(queued && calls && !blocked); ++canceled; }
++    PonWait block() { assert(queued && !canceled); ++blocked; return result; }
++};
+ int main() {
++    {
++        WaitMock before; before.calls=1;
++        assert(ponWaitOnce(before)==PonRace && !before.queued);
++        WaitMock during; during.during=true;
++        assert(ponWaitOnce(during)==PonRace && during.canceled==1 && !during.blocked);
++        WaitMock refused; refused.refuse=true;
++        assert(ponWaitOnce(refused)==PonWaitError && !refused.blocked && !refused.canceled);
++        for (auto v : {PonWoken,PonTick,PonWaitError}) {
++            WaitMock w; w.result=v;
++            assert(ponWaitOnce(w)==v && w.blocked==1 && w.queued==1 && !w.canceled);
++        }
++    }
+     for(unsigned i=0;i<13;++i){
+         Fake io; PonProbe p;
+         io.reg[0x15]=io.reg[0x18]=0;

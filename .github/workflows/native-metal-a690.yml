@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI72 Gaokun3 26C62 direct PON IRQ before polling
+run-name: CI73 Gaokun3 26C62 wake button worker from PON IRQ
 on: workflow_dispatch
 permissions:
   contents: read
@@ -119,6 +119,10 @@ jobs:
           direct_tree=$(git write-tree)
           test "$direct_tree" = 379eb4f6b5e12460e76245464a2f5a6ff31ad444
           echo "direct_tree=$direct_tree" >> ../sources.txt
+          git apply --index --whitespace=nowarn ../bindings/ci73-wait.patch
+          wait_tree=$(git write-tree)
+          test "$wait_tree" = ea8e442775288e1360429a7d10d3d93308f1e916
+          echo "wait_tree=$wait_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"
