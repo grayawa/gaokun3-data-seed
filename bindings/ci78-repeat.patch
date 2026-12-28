@@ -1,0 +1,288 @@
+diff --git a/board/gaokun3/native/GaokunBacklightSysctl.c b/board/gaokun3/native/GaokunBacklightSysctl.c
+index fcc1413..47e39e8 100644
+--- a/board/gaokun3/native/GaokunBacklightSysctl.c
++++ b/board/gaokun3/native/GaokunBacklightSysctl.c
+@@ -105,6 +105,7 @@ extern int gaokun_drain_read(char *, size_t);
+ extern void gaokun_drain_check(void);
+ extern void gaokun_pause_check(void);
+ extern int gaokun_nap_arm(void);
++extern int gaokun_nap_recycle(void);
+ extern int gaokun_nap_read(char *,size_t);
+ static int gaokun_nap_sysctl SYSCTL_HANDLER_ARGS {
+ #pragma unused(oidp, arg1, arg2)
+@@ -114,7 +115,7 @@ static int gaokun_nap_sysctl SYSCTL_HANDLER_ARGS {
+     return gaokun_snapshot_out(req,text,sizeof(text),n);
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, gaokun_nap, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+-            NULL, 0, gaokun_nap_sysctl, "A", "One-shot platform sleep trial");
++            NULL, 0, gaokun_nap_sysctl, "A", "Bounded platform sleep trial");
+ extern int gaokun_flush_check(void);
+ extern int gaokun_flush_read(char *, size_t);
+ static int gaokun_flush_sysctl SYSCTL_HANDLER_ARGS {
+@@ -157,12 +158,13 @@ static int gaokun_drain_check_sysctl SYSCTL_HANDLER_ARGS {
+     else if (value == 2) gaokun_pause_check();
+     else if (value == 3) return gaokun_flush_check() ? EBUSY : 0;
+     else if (value == 4) return gaokun_nap_arm() ? EBUSY : 0;
++    else if (value == 5) return gaokun_nap_recycle() ? EBUSY : 0;
+     else return EINVAL;
+     return 0;
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, gaokun_drain_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+             NULL, 0, gaokun_drain_check_sysctl, "I",
+-            "Root: 1 observes quiet, 2 pauses dispatch, 3 requests a 2 ms hold after the next internal flush within 3 s, 4 arms one software sleep on gkn=3.");
++            "Root: 1 observes quiet, 2 pauses dispatch, 3 requests a 2 ms hold after the next internal flush within 3 s, 4 arms one software sleep, 5 retires a verified wake with gkr=3.");
+ #endif
+ 
+ extern int gaokun_cadence_read(char *, size_t);
+diff --git a/board/gaokun3/native/GaokunNap.h b/board/gaokun3/native/GaokunNap.h
+index f93a6de..4a4d435 100644
+--- a/board/gaokun3/native/GaokunNap.h
++++ b/board/gaokun3/native/GaokunNap.h
+@@ -2,11 +2,11 @@
+ #pragma once
+ #include <stdint.h>
+ 
+-// One trial per boot. Pack phase and expiry together so an expired
++// One trial per ticket. Pack phase and expiry together so an expired
+ // authorization cannot be renewed by an unrelated flush.
+ class GaokunNap {
+     uint64_t word;
+-    uint32_t dirtyFlag;
++    uint32_t dirtyFlag, completed;
+     static constexpr uint64_t mask=15;
+     uint64_t load() const { return __atomic_load_n(&word,__ATOMIC_ACQUIRE); }
+     bool change(uint64_t old,uint64_t next) {
+@@ -17,7 +17,19 @@ class GaokunNap {
+         return now<(UINT64_MAX>>4)-delta ? ((now+delta)<<4)|s : 0;
+     }
+ public:
+-    enum Phase : unsigned { Idle, Prepared, Armed, Queued, Waiting, Rejected, Returned, Expired, Continuing };
++    enum Phase : unsigned { Idle, Prepared, Armed, Queued, Waiting, Rejected, Returned, Expired, Continuing, Recycling };
++    unsigned previous() const { return __atomic_load_n(&completed,__ATOMIC_ACQUIRE); }
++    // Only a completed return may be retired. Never clear write tracking,
++    // failed admissions or timeouts. Each new attempt needs a fresh flush.
++    template<class Check> bool recycle(unsigned entries, Check check) {
++        if (!entries || entries >= 3 || !change(Returned,Recycling)) return false;
++        if (entries != previous()+1 || !check()) {
++            (void)change(Recycling,Returned);
++            return false;
++        }
++        __atomic_store_n(&completed,entries,__ATOMIC_RELEASE);
++        return change(Recycling,Idle);
++    }
+     unsigned phase(uint64_t now) const {
+         const auto v=load();
+         const unsigned p=v&mask;
+diff --git a/board/gaokun3/native/GaokunNvme.cpp b/board/gaokun3/native/GaokunNvme.cpp
+index 30d07e0..2d3cd03 100644
+--- a/board/gaokun3/native/GaokunNvme.cpp
++++ b/board/gaokun3/native/GaokunNvme.cpp
+@@ -1293,12 +1293,41 @@ extern "C" int gaokun_nap_enter(void);
+ extern "C" void gaokun_nap_finish(void);
+ extern "C" int gaokun_nap_read(char *,size_t);
+ 
++extern "C" int gaokun_pon_recycle(void);
++extern "C" int gaokun_nap_recycle(void);
++extern "C" int gaokun_nap_recycle(void) {
++    unsigned rounds=0;
++    if (!PE_parse_boot_argn("gkr",&rounds,sizeof(rounds)) || rounds!=3 ||
++        !gaokun_nap_enabled() || gNap.phase(0)!=GaokunNap::Returned) return -1;
++    const auto &s=armcpu_sleep_stats;
++    const unsigned entries=s.entries;
++    return gNap.recycle(entries,[&] {
++        if (s.phase!=5 || s.unarmed || s.cpu_off_failures || s.masked || s.spurious ||
++            armcpu_quiesce_calls!=entries*8 || armcpu_halt_calls!=entries*8 ||
++            !s.asleep_ticks || armcpu_smp_running!=7 || !armcpu_cpu_init_completed ||
++            !DrainClock{19200000}.ready() || !gSleepIo.drain.idle() ||
++            gSleepIo.drain.failed() || gSleepIo.drain.flushTicket() ||
++            gSleepIo.get(gSleepIo.failed) ||
++            __atomic_load_n(&gNapLastError,__ATOMIC_ACQUIRE) ||
++            __atomic_load_n(&gNapContinued,__ATOMIC_ACQUIRE)!=entries) return false;
++        for (unsigned i=0;i<8;i++)
++            if (!armcpu_core_timer[i] || armcpu_smp_fail[i] || (i && armcpu_smp_step[i]!=7))
++                return false;
++        if (gaokun_nap_seconds()==3)
++            return s.last_reason==ArmcpuWakeTimer && s.last_intid==27 &&
++                   s.asleep_ticks>=57600000 && s.asleep_ticks<76800000 && !gaokun_pon_request(0);
++        return gaokun_nap_seconds()==20 && s.last_reason==ArmcpuWakeSource &&
++               s.last_intid==513 && s.asleep_ticks<384000000 && gaokun_pon_recycle();
++    }) ? 0 : -1;
++}
++
+ static bool gaokun_nap_ready() {
+     const auto &s=armcpu_sleep_stats;
+     return gaokun_nap_enabled() && arm64_platform_sleep_hook &&
+         armcpu_smp_conduit==1 && armcpu_smp_running==7 && armcpu_cpu_init_completed &&
+         (gaokun_nap_seconds()==20 ? gaokun_pon_nap_ready() : !gaokun_pon_request(0)) &&
+-        !s.entries && !s.unarmed && !s.cpu_off_failures && !s.phase &&
++        s.entries==gNap.previous() && !s.unarmed && !s.cpu_off_failures &&
++        s.phase==(s.entries ? 5u : 0u) &&
+         DrainClock{19200000}.ready() && !gSleepIo.drain.failed();
+ }
+ 
+@@ -1323,7 +1352,7 @@ extern "C" void gaokun_nap_pm(unsigned error) {
+ }
+ extern "C" int gaokun_nap_continue(void) {
+     if (!gaokun_nap_ready() || !gNap.continueSleep(DrainClock{19200000}.us())) return 0;
+-    __atomic_store_n(&gNapContinued,1u,__ATOMIC_RELEASE);
++    __atomic_fetch_add(&gNapContinued,1u,__ATOMIC_RELEASE);
+     return 1;
+ }
+ extern "C" int gaokun_nap_enter(void) {
+@@ -1334,11 +1363,11 @@ extern "C" void gaokun_nap_finish(void) { gNap.finish(); }
+ extern "C" int gaokun_nap_read(char *text,size_t cap) {
+     const auto &s=armcpu_sleep_stats;
+     const int n=snprintf(text,cap,
+-        "v=2 enabled=%u state=%u dirty=%u idle=%u intid=%u spurious=%u masked=%u checks=%u err=%u continued=%u seconds=%u",
++        "v=2 enabled=%u state=%u dirty=%u idle=%u intid=%u spurious=%u masked=%u checks=%u err=%u continued=%u seconds=%u previous=%u",
+         gaokun_nap_enabled(),gNap.phase(DrainClock{19200000}.us()),unsigned(gNap.dirty()),
+         unsigned(gSleepIo.drain.idle()),s.last_intid,s.spurious,s.masked,
+         __atomic_load_n(&gNapChecks,__ATOMIC_RELAXED),__atomic_load_n(&gNapLastError,__ATOMIC_RELAXED),
+-        __atomic_load_n(&gNapContinued,__ATOMIC_ACQUIRE),gaokun_nap_seconds());
++        __atomic_load_n(&gNapContinued,__ATOMIC_ACQUIRE),gaokun_nap_seconds(),gNap.previous());
+     return n>0 && size_t(n)<cap ? n+1 : 0;
+ }
+ 
+diff --git a/board/gaokun3/native/GaokunPonProbe.h b/board/gaokun3/native/GaokunPonProbe.h
+index a0e3d92..2c639fd 100644
+--- a/board/gaokun3/native/GaokunPonProbe.h
++++ b/board/gaokun3/native/GaokunPonProbe.h
+@@ -88,7 +88,7 @@ template<class Wait> static PonWait ponWaitOnce(Wait &wait) {
+     return wait.block();
+ }
+ struct PonProbe {
+-    enum : unsigned { Idle, Check, Listen, Armed, Checked, Hit, Expired, Failed, GateListen, IrqListen, DirectListen };
++    enum : unsigned { Idle, Check, Listen, Armed, Checked, Hit, Expired, Failed, GateListen, IrqListen, DirectListen, Recycling };
+     enum : unsigned { Route=1, Parent, Map, Busy, Config, Enable, Verify, Read,
+                       Disable, Clear, Restore, Unexpected, AckRejected, LatchRead,
+                       LatchStuck, GateChanged, Sibling, PicStuck };
+@@ -110,6 +110,24 @@ struct PonProbe {
+         return get()==(Armed|(1u<<16)) && gate==67 && attached==1 && !calls &&
+                !maskError && (lines&0xff570fu)==0xa04709u;
+     }
++    // The route remains installed and masked. Only retire a single
++    // acknowledged power event. A new isolated preflight is mandatory.
++    bool recycle(unsigned gate, unsigned attached, unsigned *calls,
++                 unsigned maskError, uint32_t lines) {
++        unsigned old=get();
++        if ((old & ~(2u<<16)) != (Hit|(125u<<16)) || gate!=219 || attached!=1 ||
++            maskError || (lines&0xff570fu)!=0xa04708u ||
++            !__atomic_compare_exchange_n(&status,&old,unsigned(Recycling),false,
++                                         __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return false;
++        unsigned expected=1;
++        if (!__atomic_compare_exchange_n(calls,&expected,0u,false,
++                                         __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
++            publish(Failed,Parent,0,0);
++            return false;
++        }
++        publish(Idle,0,0,0);
++        return true;
++    }
+     bool request(unsigned mode) {
+         unsigned old = get();
+         if (mode==5) {
+diff --git a/board/gaokun3/patches/r35/buttons-wake.patch b/board/gaokun3/patches/r35/buttons-wake.patch
+index 1c262ab..2740578 100644
+--- a/board/gaokun3/patches/r35/buttons-wake.patch
++++ b/board/gaokun3/patches/r35/buttons-wake.patch
+@@ -83,7 +83,7 @@
+ +#endif
+    }
+  }
+-@@ -122,6 +157,28 @@
++@@ -122,6 +157,34 @@
+    }
+  }
+  
+@@ -94,6 +94,12 @@
+ +  if (!__atomic_load_n(&gWakeSamples[0], __ATOMIC_ACQUIRE)) return -1;
+ +  return gPonProbe.request(unsigned(mode)) ? 0 : -1;
+ +}
+++int gaokun_pon_recycle(void);
+++int gaokun_pon_recycle(void) {
+++  return gPonProbe.recycle(__atomic_load_n(&gGateResult,__ATOMIC_ACQUIRE),
+++      __atomic_load_n(&gPonAttached,__ATOMIC_ACQUIRE), &gPonCalls,
+++      __atomic_load_n(&gPonMaskError,__ATOMIC_ACQUIRE), armcpu_gaokun_wake_lines());
+++}
+ +int gaokun_pon_nap_ready(void);
+ +int gaokun_pon_nap_ready(void) {
+ +  if (gPonProbe.get() != (PonProbe::Armed|(1u<<16))) return 0;
+diff --git a/tests/gaokun_nap_host.cpp b/tests/gaokun_nap_host.cpp
+index bee144e..80c7575 100644
+--- a/tests/gaokun_nap_host.cpp
++++ b/tests/gaokun_nap_host.cpp
+@@ -94,5 +94,32 @@ int main() {
+         assert(a.phase(30000006)==(pass?N::Returned:N::Rejected));
+         assert(!a.prepare(30000007) && !a.arm(30000008) && !a.queue(30000009));
+     }
++    N repeat{};
++    assert(!repeat.recycle(1,[]{return true;}));
++    for (unsigned cycle=0; cycle<3; ++cycle) {
++        assert(repeat.previous()==cycle && repeat.phase(0)==N::Idle);
++        assert(!repeat.arm(1) && !repeat.queue(1));
++        repeat.flushed();
++        assert(repeat.prepare(1) && repeat.arm(2) && repeat.queue(3));
++        assert(repeat.continueSleep(4) && repeat.enter(5,true));
++        assert(!repeat.recycle(cycle+1,[]{return true;}));
++        repeat.finish();
++        repeat.writeStarted();
++        assert(!repeat.recycle(0,[]{return true;}));
++        assert(!repeat.recycle(cycle+2,[]{return true;}));
++        assert(!repeat.recycle(cycle+1,[]{return false;}));
++        assert(repeat.phase(0)==N::Returned);
++        std::atomic<unsigned> wins{0}, checks{0};
++        auto retire=[&]{
++            if (repeat.recycle(cycle+1,[&]{ ++checks; return true; })) ++wins;
++        };
++        std::thread contender(retire);
++        retire();
++        contender.join();
++        assert(wins==(cycle<2) && checks==wins);
++        assert(repeat.dirty() && !repeat.prepare(6));
++    }
++    assert(repeat.phase(0)==N::Returned && repeat.previous()==2);
++    puts("PASS three independent cycles, preserved write tracking and single retirement");
+     puts("PASS timed sleep admission, competing requests, expiry and final I/O check");
+ }
+diff --git a/tests/gaokun_pon_host.cpp b/tests/gaokun_pon_host.cpp
+index 02f5bc9..c540c55 100644
+--- a/tests/gaokun_pon_host.cpp
++++ b/tests/gaokun_pon_host.cpp
+@@ -122,6 +122,37 @@ struct WaitMock {
+     PonWait block() { assert(queued && !canceled); ++blocked; return result; }
+ };
+ int main() {
++    for (unsigned status : {0x7f0005u,0x7d0005u}) {
++        PonProbe p{};
++        p.status=status;
++        unsigned calls=1;
++        constexpr unsigned lines=0xa04708u;
++        for (unsigned bit : {0u,1u,2u,3u,8u,9u,10u,12u,14u,16u,23u})
++            assert(!p.recycle(219,1,&calls,0,lines^(1u<<bit)));
++        assert(!p.recycle(67,1,&calls,0,lines));
++        assert(!p.recycle(219,1,&calls,1,lines));
++        assert(!p.recycle(219,0,&calls,0,lines));
++        assert(calls==1 && p.get()==status);
++        assert(p.recycle(219,1,&calls,0,lines));
++        assert(!calls && !p.get() && !p.request(5) && p.request(1));
++    }
++    for (unsigned count : {0u,1u,2u}) {
++        for (unsigned bit : {1u,4u,8u,16u,32u,64u}) {
++            PonProbe bad{};
++            bad.status=0x7f0005u^(bit<<16);
++            unsigned calls=count;
++            assert(!bad.recycle(219,1,&calls,0,0xa04708u));
++            assert(calls==count);
++        }
++        if (count!=1) {
++            PonProbe bad{};
++            bad.status=0x7f0005u;
++            unsigned calls=count;
++            assert(!bad.recycle(219,1,&calls,0,0xa04708u));
++            assert(calls==count && !bad.request(1) && !bad.request(5));
++        }
++    }
++
+     {
+         PonProbe p;
+         constexpr unsigned live=0xa04f09u;

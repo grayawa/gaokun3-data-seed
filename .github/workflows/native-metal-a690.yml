@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI77 Gaokun3 26C62 timed PON wake
+run-name: CI78 Gaokun3 26C62 bounded repeat sleep
 on: workflow_dispatch
 permissions:
   contents: read
@@ -139,6 +139,10 @@ jobs:
           ponnap_tree=$(git write-tree)
           test "$ponnap_tree" = a51dca59fd73295fe39c782fd3e7548b23c83e82
           echo "ponnap_tree=$ponnap_tree" >> ../sources.txt
+          git apply --index --whitespace=nowarn ../bindings/ci78-repeat.patch
+          repeat_tree=$(git write-tree)
+          test "$repeat_tree" = b9ed5729db7bc6587f1590d5cf7bbe4d01497eb1
+          echo "repeat_tree=$repeat_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"
