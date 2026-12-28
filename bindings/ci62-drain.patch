@@ -36,7 +36,7 @@ index 2d481a9..b5e2a64 100644
  
  extern int gaokun_cadence_read(char *, size_t);
 diff --git a/board/gaokun3/native/GaokunNvme.cpp b/board/gaokun3/native/GaokunNvme.cpp
-index 0a43632..6b70f97 100644
+index 0a43632..6f1059b 100644
 --- a/board/gaokun3/native/GaokunNvme.cpp
 +++ b/board/gaokun3/native/GaokunNvme.cpp
 @@ -231,7 +231,12 @@ void setLogState(const char *state) {
@@ -63,7 +63,7 @@ index 0a43632..6b70f97 100644
      __atomic_clear(&recording, __ATOMIC_RELEASE);
  }
  
-@@ -1236,6 +1244,47 @@ extern "C" uint32_t gaokun_wifi_smmu_status(uint32_t *outEvtProd, uint32_t befor
+@@ -1236,6 +1244,48 @@ extern "C" uint32_t gaokun_wifi_smmu_status(uint32_t *outEvtProd, uint32_t befor
  }
  #endif
  
@@ -79,7 +79,8 @@ index 0a43632..6b70f97 100644
 +    }
 +    uint64_t us() const {
 +        uint64_t ticks;
-+        __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(ticks) :: "memory");
++        // Darwin's assembler treats a semicolon as a comment. Keep MRS on its own line.
++        __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(ticks) :: "memory");
 +        return (ticks / hz) * 1000000u + ((ticks % hz) * 1000000u) / hz;
 +    }
 +    void wait() const { IOSleep(2); }
@@ -364,3 +365,37 @@ index 0000000..c0ab85d
 +    assert(run(gate, noop) == D::Quiet);
 +    puts("PASS block + journal drain, timeout, failure, recovery and 20000 interleavings");
 +}
+diff --git a/tests/test_gaokun_drain_clock.py b/tests/test_gaokun_drain_clock.py
+new file mode 100644
+index 0000000..68fca7e
+--- /dev/null
++++ b/tests/test_gaokun_drain_clock.py
+@@ -0,0 +1,28 @@
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Compile the actual counter reader with the Darwin assembler, even on Linux."""
++from pathlib import Path
++import re
++import subprocess as sp
++import tempfile
++import unittest
++
++
++class DrainClock(unittest.TestCase):
++    def test_counter_instruction(self):
++        src = Path(__file__).resolve().parents[1] / "board/gaokun3/native/GaokunNvme.cpp"
++        text = src.read_text().split("struct DrainClock {", 1)[1].split("void wait()", 1)[0]
++        asm, = re.findall(r'__asm__ volatile\([^\n]+;', text)
++        code = 'unsigned long long sample(void) { unsigned long long ticks;\n' + asm + '\nreturn ticks; }\n'
++        with tempfile.TemporaryDirectory() as d:
++            obj = Path(d) / "counter.o"
++            sp.run(["clang", "-target", "arm64-apple-darwin", "-ffreestanding", "-O2",
++                    "-x", "c", "-c", "-", "-o", obj], input=code, text=True, check=True)
++            # Little-endian ISB followed by MRS Xn,CNTVCT_EL0. Ignore Rt.
++            data = obj.read_bytes()
++            i = data.index(bytes.fromhex("df3f03d5")) + 4
++            insn = int.from_bytes(data[i:i + 4], "little")
++            self.assertEqual(insn & ~31, 0xd53be040, "missing MRS CNTVCT_EL0")
++
++
++if __name__ == "__main__":
++    unittest.main()

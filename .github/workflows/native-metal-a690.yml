@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI62 Gaokun3 26C62 revocable storage quiet check
+run-name: CI62B Gaokun3 26C62 revocable storage quiet check
 on: workflow_dispatch
 permissions:
   contents: read
@@ -77,7 +77,7 @@ jobs:
           echo "sleep_tree=$sleep_tree" >> ../sources.txt
           git apply --index ../bindings/ci62-drain.patch
           drain_tree=$(git write-tree)
-          test "$drain_tree" = 1479ce5d4307735090284a80995702519eec6510
+          test "$drain_tree" = 2231c8aad6641879a99e87e3b94cf74e80d67073
           echo "drain_tree=$drain_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
