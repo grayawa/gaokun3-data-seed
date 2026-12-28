@@ -1,4 +1,5 @@
 name: Clean Gaokun3 upstream build
+run-name: CI60 Gaokun3 26C62 · PRs 43–50
 on: workflow_dispatch
 permissions:
   contents: read
@@ -40,7 +41,15 @@ jobs:
           base=2d7ca177a4ad913f3c732b3c84955aab419b8df6
           bt=4e01ff1eeecb693ed65f09b3a5e086ae7c3421c8
           aks=81d41e8652c85521192a192a3a211951ed04252d
-          git fetch -q --depth=8 https://github.com/gaokun3/macos.git "$bt" "$aks"
+          extras=(
+            572ab471a4dd3fb2f327bdaa4368b1eb67671124 # PR 44
+            ce70b1607d6c8d7d703c1b1a248ce4511af23ab9 # PR 45
+            ec0b47cdc164bcb5d3bc87aa071ac6147b917cfc # PR 46
+            87040800a4750662295b8d409b8b370f63081a96 # PR 47
+            7bf2b4b04accf5feb14c2af3033a32fa133dce4a # PR 48
+            6955582fa78b03f06bffbca9e01612df928dbef1 # PR 49
+          )
+          git fetch -q --depth=8 https://github.com/gaokun3/macos.git "$bt" "$aks" "${extras[@]}"
           test "$(git merge-base "$bt" "$aks")" = "$base"
           git checkout -q --detach "$bt"
           git -c user.name=CI -c user.email=ci@example.invalid merge --no-commit --no-ff "$aks"
@@ -50,6 +59,19 @@ jobs:
           patched=$(git write-tree)
           test "$patched" = 6974fc537f089457d8deec049446650e0ba9fb70
           printf '%s\n' "workflow=$GITHUB_SHA" "base=$base" "bt=$bt" "aks=$aks" "tree=$tree" "patched=$patched" > ../sources.txt
+          # Keep the Bluetooth test runner and integrate the VM and touch tests.
+          n=44
+          for sha in "${extras[@]}"; do
+            test "$(git rev-parse "$sha^")" = "$base"
+            git diff --binary "$base" "$sha" -- . ':(exclude)tests/check_rework.py' | git apply --index --whitespace=nowarn -
+            echo "pr$n=$sha" >> ../sources.txt
+            n=$((n + 1))
+          done
+          git apply --index ../bindings/ci60-host.patch
+          combined=$(git write-tree)
+          test "$combined" = 538b4560128b8d91242630baf8c14d6b7424b32f
+          echo "combined=$combined" >> ../sources.txt
+          cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"
           mkdir -p .build/26C62
@@ -151,8 +173,8 @@ jobs:
                       stage(out, cfg, release.LAYOUT, Path.cwd().parent / "bindings")''')
           p.write_text(t)
           PY
-          python3 -B tests/test_system_keychain.py
-          python3 -B tests/check_rework.py --bluetooth
+          python3 -B tests/test_board_rtc.py -v
+          python3 -B tests/check_rework.py
           xcrun clang -arch arm64 -O2 -fblocks -Wall -Wextra -Werror board/gaokun3/bluetooth/BlueTool.c -o ../BlueTool
           python3 ../bindings/pin_services.py
           git diff --stat
@@ -186,7 +208,7 @@ jobs:
           import subprocess
           symbols = set(line.split()[-1] for line in subprocess.check_output(
               ['xcrun','nm','-U',str(native)], text=True).splitlines() if line.strip())
-          for symbol in ('_qbt_transport_init','_native_aks_call_detail','_native_aks_per_user_not_found','_native_aks_soft_screen_lock'):
+          for symbol in ('_gaokun_rtc_stats','_qbt_transport_init','_native_aks_call_detail','_native_aks_per_user_not_found','_native_aks_soft_screen_lock'):
               assert symbol in symbols, symbol
               print('Verified kernel symbol', symbol)
           shutil.copyfile(native, folder / 'mach.kernel')
