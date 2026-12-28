@@ -37,9 +37,16 @@ jobs:
           df -h .
           git init -q port
           cd port
-          git fetch -q --depth=1 https://github.com/gaokun3/macos.git 70afb37f90d261ba17926305ddfbfafebf843d1b
-          git checkout -q --detach FETCH_HEAD
-          test "$(git rev-parse HEAD)" = 70afb37f90d261ba17926305ddfbfafebf843d1b
+          base=2d7ca177a4ad913f3c732b3c84955aab419b8df6
+          bt=4e01ff1eeecb693ed65f09b3a5e086ae7c3421c8
+          aks=81d41e8652c85521192a192a3a211951ed04252d
+          git fetch -q --depth=8 https://github.com/gaokun3/macos.git "$bt" "$aks"
+          test "$(git merge-base "$bt" "$aks")" = "$base"
+          git checkout -q --detach "$bt"
+          git -c user.name=CI -c user.email=ci@example.invalid merge --no-commit --no-ff "$aks"
+          tree=$(git write-tree)
+          test "$tree" = a08646901d8b4c8c4851002b7f1e362fb16ee3f9
+          printf '%s\n' "workflow=$GITHUB_SHA" "base=$base" "bt=$bt" "aks=$aks" "tree=$tree" > ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"
           mkdir -p .build/26C62
@@ -66,7 +73,7 @@ jobs:
       - uses: actions/cache/restore@v4
         id: pins
         with:
-          key: 70afb37f-arm64-xcode266-mesa-01
+          key: a0864690-arm64-xcode266-mesa-01
           path: |
             port/.build/src
             port/.build/upstream
@@ -93,7 +100,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: steps.pins.outputs.cache-hit != 'true'
         with:
-          key: 70afb37f-arm64-xcode266-mesa-01
+          key: a0864690-arm64-xcode266-mesa-01
           path: |
             port/.build/src
             port/.build/upstream
@@ -140,27 +147,14 @@ jobs:
                   def shared_build(out, cfg):
                       stage(out, cfg, release.LAYOUT, Path.cwd().parent / "bindings")''')
           p.write_text(t)
-          from pathlib import Path
-          p = Path("board/gaokun3/display/GaokunDpuUbwcRot.h")
-          t = p.read_text()
-          old = "((op ^ wantQseed) == 0x80000000U || (owned && blend[0]==0))"
-          assert t.count(old)==1
-          t = t.replace(old, """(Compact ? (trialQseedRev && (owned ? blend[0]==0 : (op ^ wantQseed)==0x80000000U))
-                                          : ((op ^ wantQseed) == 0x80000000U || (owned && blend[0]==0)))""")
-          p.write_text(t)
           PY
-          git apply --check ../bindings/bt7.patch
-          git apply ../bindings/bt7.patch
-          clang++ -std=c++17 -Wall -Wextra -Werror -I board/gaokun3/native ../bindings/bt3_test.cpp -o "$RUNNER_TEMP/test_bt3"
-          "$RUNNER_TEMP/test_bt3"
-          clang++ -std=c++17 -Wall -Wextra -Werror tests/gaokun_bt_uart_fifo.cpp -o "$RUNNER_TEMP/test_bt4"
-          "$RUNNER_TEMP/test_bt4"
-          clang++ -std=c++17 -Wall -Wextra -Werror tests/gaokun_bt_tlv.cpp -o "$RUNNER_TEMP/test_tlv"
-          "$RUNNER_TEMP/test_tlv"
+          python3 -B tests/test_system_keychain.py
+          python3 -B tests/check_rework.py --bluetooth
+          xcrun clang -arch arm64 -O2 -fblocks -Wall -Wextra -Werror board/gaokun3/bluetooth/BlueTool.c -o ../BlueTool
           python3 ../bindings/pin_services.py
           git diff --stat
-          git diff -- board/gaokun3/display/GaokunDpuUbwcRot.h
-          make kernel
+          GK3_BT_TTY=1 python3 -B tools/build_kernel.py --system-keychain
+          cp ../BlueTool ../sources.txt .build/native/
           echo "dd0933e920712cd37b539f02497aebf00e212a11f75488bab7229962740e9e92  .build/native/Desktop.gpuaddon" | shasum -a 256 -c -
         id: package
       - name: Validate optional Wi-Fi and OSK selection
@@ -170,7 +164,7 @@ jobs:
           from pathlib import Path
           import json, hashlib, shutil
           import device_package as package
-          folder = package.OUT / (package.OUT / 'candidate').read_text().strip()
+          folder = package.OUT / (package.OUT / 'candidate-system-keychain').read_text().strip()
           bound = package.service_trust(folder, {'gaokun-wifi':'5','gaokun-osk':'1'})
           assert bound.name == 'Wifi.trustcache'
           for name, digest in {
@@ -185,9 +179,14 @@ jobs:
               print('Verified existing Data service', name, digest)
           report = json.loads((folder / 'kernel.json').read_bytes())
           native = Path(report['native'])
-          if native.exists():
-              assert hashlib.sha256(native.read_bytes()).hexdigest() == report['inputs']['native_sha256']
-              shutil.copyfile(native, folder / 'mach.kernel')
+          assert hashlib.sha256(native.read_bytes()).hexdigest() == report['inputs']['native_sha256']
+          import subprocess
+          symbols = set(line.split()[-1] for line in subprocess.check_output(
+              ['xcrun','nm','-U',str(native)], text=True).splitlines() if line.strip())
+          for symbol in ('_qbt_transport_init','_native_aks_call_detail','_native_aks_per_user_not_found','_native_aks_soft_screen_lock'):
+              assert symbol in symbols, symbol
+              print('Verified kernel symbol', symbol)
+          shutil.copyfile(native, folder / 'mach.kernel')
           print("Service trust verified", bound.name, hashlib.sha256(bound.read_bytes()).hexdigest())
           PY
           grep -c '^.set ' .build/native/*/StorageAddresses.S
@@ -232,7 +231,9 @@ jobs:
             port/.build/native/*/Keyboard.trustcache
             port/.build/native/*/Release.trustcache
             port/.build/native/*/mach.kernel
-            port/.build/native/candidate
+            port/.build/native/candidate-system-keychain
+            port/.build/native/BlueTool
+            port/.build/native/sources.txt
             port/.build/native/Desktop.gpuaddon
             port/.build/nm_a690_plugin/bundle-receipt.json
             port/.build/efi/slbounce/Gaokun3SlBounce.efi
