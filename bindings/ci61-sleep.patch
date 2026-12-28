@@ -1,0 +1,302 @@
+diff --git a/board/gaokun3/native/GaokunBacklightSysctl.c b/board/gaokun3/native/GaokunBacklightSysctl.c
+index c8288d5..2d481a9 100644
+--- a/board/gaokun3/native/GaokunBacklightSysctl.c
++++ b/board/gaokun3/native/GaokunBacklightSysctl.c
+@@ -64,6 +64,19 @@ static int gaokun_snapshot_out(struct sysctl_req *req, char *text, size_t capaci
+     return SYSCTL_OUT(req, text, (size_t)n);
+ }
+ 
++#if GK3_MAIN
++extern int gaokun_sleep_read(char *, size_t);
++static int gaokun_sleep_sysctl SYSCTL_HANDLER_ARGS {
++#pragma unused(oidp, arg1, arg2)
++    if (req->newptr) return EPERM;
++    char text[640];
++    int n = gaokun_sleep_read(text, sizeof(text));
++    return gaokun_snapshot_out(req, text, sizeof(text), n);
++}
++SYSCTL_PROC(_kern, OID_AUTO, gaokun_sleep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++            NULL, 0, gaokun_sleep_sysctl, "A", "Gaokun3 passive CPU and block request snapshot");
++#endif
++
+ extern int gaokun_cadence_read(char *, size_t);
+ extern int gaokun_pace_read(char *, size_t);
+ static int gaokun_pace_sysctl SYSCTL_HANDLER_ARGS {
+diff --git a/board/gaokun3/native/GaokunNvme.cpp b/board/gaokun3/native/GaokunNvme.cpp
+index 8ad98ee..0a43632 100644
+--- a/board/gaokun3/native/GaokunNvme.cpp
++++ b/board/gaokun3/native/GaokunNvme.cpp
+@@ -34,6 +34,9 @@
+ #include "GaokunUsbStore.h"
+ #endif
+ 
++#if GK3_MAIN
++#include "GaokunSleepSnapshot.inc"
++#endif
+ OSDefineMetaClassAndStructors(GaokunNvmeBlock, IOBlockStorageDevice)
+ extern "C" kmod_info_t g_kernel_kmod_info;
+ extern "C" { uint32_t gk_storage_verified; }
+diff --git a/board/gaokun3/native/GaokunNvmeBlock.h b/board/gaokun3/native/GaokunNvmeBlock.h
+index f77eae4..0cb62da 100644
+--- a/board/gaokun3/native/GaokunNvmeBlock.h
++++ b/board/gaokun3/native/GaokunNvmeBlock.h
+@@ -7,6 +7,11 @@
+ #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
+ #include <libkern/c++/OSString.h>
+ 
++#if GK3_MAIN
++#include "GaokunSleepIo.h"
++static GaokunSleepIo gSleepIo = {};
++#endif
++
+ class GaokunNvmeBlock : public IOBlockStorageDevice {
+     OSDeclareDefaultStructors(GaokunNvmeBlock)
+     enum class Op : uint8_t { Read, Write, Flush };
+@@ -28,6 +33,9 @@ class GaokunNvmeBlock : public IOBlockStorageDevice {
+     thread_t worker = THREAD_NULL;
+ 
+     void enqueueNvmeRequest(Request *req) {
++#if GK3_MAIN
++        gSleepIo.accept();
++#endif
+         if (tail) tail->next = req;
+         else head = req;
+         tail = req;
+@@ -150,6 +158,10 @@ public:
+                 IOLockUnlock(lock);
+                 return failure;
+             }
++#if GK3_MAIN
++            const unsigned sleepOp = req->op == Op::Read ? 1u : req->op == Op::Write ? 2u : 3u;
++            gSleepIo.begin(sleepOp);
++#endif
+             head = req->next;
+             if (!head) tail = nullptr;
+             IOLockUnlock(lock);
+@@ -159,6 +171,9 @@ public:
+                 IOLockLock(lock);
+                 if (failure) online = false;
+                 req->success = !failure;
++#if GK3_MAIN
++                gSleepIo.finish(sleepOp, !failure);
++#endif
+                 req->finished = true;
+                 IOLockWakeup(lock, req, false);
+                 IOLockUnlock(lock);
+@@ -215,6 +230,9 @@ public:
+                                 (strcmp(failure, "read-only") == 0 ? kIOReturnNotWritable : kIOReturnIOError);
+             if (denied) failure=nullptr;
+             done.action(done.target, done.parameter, st, offset);
++#if GK3_MAIN
++            gSleepIo.finish(sleepOp, st == kIOReturnSuccess);
++#endif
+         }
+     }
+ };
+diff --git a/board/gaokun3/native/GaokunSleepIo.h b/board/gaokun3/native/GaokunSleepIo.h
+new file mode 100644
+index 0000000..f19cbf6
+--- /dev/null
++++ b/board/gaokun3/native/GaokunSleepIo.h
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++
++// Observation only. Multiple enqueuers, one consumer per block device.
++// Outstanding covers dequeue, I/O and the asynchronous completion callback.
++// Sampling these fields does not block new requests or prove DMA quiescence.
++struct GaokunSleepIo {
++    uint32_t outstanding, active[3], completed, failed;
++    void accept() { __atomic_fetch_add(&outstanding, 1u, __ATOMIC_RELAXED); }
++    void begin(unsigned op) {
++        __atomic_fetch_add(&active[op-1], 1u, __ATOMIC_RELAXED);
++    }
++    void finish(unsigned op, bool ok) {
++        __atomic_fetch_sub(&active[op-1], 1u, __ATOMIC_RELAXED);
++        if (!ok) __atomic_fetch_add(&failed, 1u, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&completed, 1u, __ATOMIC_RELAXED);
++        __atomic_fetch_sub(&outstanding, 1u, __ATOMIC_RELAXED);
++    }
++    static unsigned get(const uint32_t &v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); }
++};
+diff --git a/board/gaokun3/native/GaokunSleepSnapshot.inc b/board/gaokun3/native/GaokunSleepSnapshot.inc
+new file mode 100644
+index 0000000..e4cf1ca
+--- /dev/null
++++ b/board/gaokun3/native/GaokunSleepSnapshot.inc
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Read CPU counters already published by the pinned ArmCpu driver. No MMIO,
++// wake requests, firmware calls, interrupt configuration or policy changes.
++#include "ArmCpuSleep.h"
++static_assert(sizeof(struct armcpu_sleep_stats) == ARMCPU_SLEEP_STATS_SIZE, "ArmCpu sleep ABI");
++extern "C" {
++extern volatile struct armcpu_sleep_stats armcpu_sleep_stats;
++extern volatile uint32_t armcpu_smp_step[8], armcpu_smp_fail[8], armcpu_core_timer[8];
++extern volatile uint32_t armcpu_smp_conduit, armcpu_smp_running, armcpu_cpu_init_completed;
++extern volatile uint32_t armcpu_quiesce_calls, armcpu_halt_calls;
++extern void (*arm64_platform_sleep_hook)(boolean_t);
++int gaokun_sleep_read(char *, size_t);
++}
++
++extern "C" int gaokun_sleep_read(char *text, size_t cap) {
++    uint32_t disabled = ~0u;
++    if (!PE_get_default("sleep-disabled", &disabled, sizeof(disabled))) disabled = ~0u;
++    uint64_t hz, now;
++    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
++    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
++    uint32_t ready = 0, fail = 0;
++    for (unsigned i=0; i<8; ++i) {
++        if (armcpu_smp_step[i] == 7) ready |= 1u << i;
++        if (armcpu_smp_fail[i]) fail |= 1u << i;
++    }
++    const auto &s = armcpu_sleep_stats;
++    const auto &io = gSleepIo;
++    const int len = snprintf(text, cap,
++        "v=1 dt=%u hook=%u psci=%u secondary=%u init=%u step7=%x fail=%x hz=%llu now=%llu "
++        "timers=%u/%u/%u/%u/%u/%u/%u/%u quiesce=%u halt=%u phase=%u entries=%u "
++        "reason=%u ticks=%llu unarmed=%u offerr=%u outstanding=%u active=%u/%u/%u done=%u errors=%u",
++        disabled, unsigned(arm64_platform_sleep_hook != nullptr), armcpu_smp_conduit,
++        armcpu_smp_running, armcpu_cpu_init_completed, ready, fail,
++        (unsigned long long)hz, (unsigned long long)now,
++        armcpu_core_timer[0],armcpu_core_timer[1],armcpu_core_timer[2],armcpu_core_timer[3],
++        armcpu_core_timer[4],armcpu_core_timer[5],armcpu_core_timer[6],armcpu_core_timer[7],
++        armcpu_quiesce_calls, armcpu_halt_calls, s.phase, s.entries, s.last_reason,
++        (unsigned long long)s.asleep_ticks, s.unarmed, s.cpu_off_failures,
++        io.get(io.outstanding), io.get(io.active[0]), io.get(io.active[1]), io.get(io.active[2]),
++        io.get(io.completed), io.get(io.failed));
++    return len > 0 && size_t(len) < cap ? len+1 : 0;
++}
+diff --git a/board/gaokun3/package/GaokunLinks.cpp b/board/gaokun3/package/GaokunLinks.cpp
+index 5a3506b..919d7f5 100644
+--- a/board/gaokun3/package/GaokunLinks.cpp
++++ b/board/gaokun3/package/GaokunLinks.cpp
+@@ -11,7 +11,9 @@
+ struct NativeAdrenoSurfaceFenceInfo;
+ 
+ extern "C" {
++#if !GK3_MAIN
+ void (*arm64_platform_sleep_hook)(boolean_t) = nullptr;
++#endif
+ #if !GK3_VERIFIED_VM
+ volatile int native_owner_root_accepted = 0;
+ volatile dev_t native_owner_root_mount_device = NODEV;
+diff --git a/board/gaokun3/patches/xnu/arm64-platform-sleep-hook.patch b/board/gaokun3/patches/xnu/arm64-platform-sleep-hook.patch
+new file mode 100644
+index 0000000..d390f7a
+--- /dev/null
++++ b/board/gaokun3/patches/xnu/arm64-platform-sleep-hook.patch
+@@ -0,0 +1,38 @@
++--- a/osfmk/arm64/cpu.c
+++++ b/osfmk/arm64/cpu.c
++@@ -99,6 +99,14 @@
++ #else
++ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sleep);
++ #endif
+++
+++/*
+++ * Optional ArmCpu platform sleep hook. The CPU driver of a board without Apple's sleep hardware (ArmCpu, boot-arg
+++ * platform-sleep=1) installs it; ml_arm_sleep then calls it instead of arm64_prepare_for_sleep, whose non-Apple version is a WFI
+++ * loop with no way back. A core other than the boot core does not return (PSCI CPU_OFF); the boot core returns once a wake source
+++ * fires and resumes through arm_init_cpu's wake path, as the virtual platform's test_sleep_in_vm does.
+++ */
+++void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
++ extern void arm64_force_wfi_clock_gate(void);
++ #if defined(APPLETYPHOON)
++ // <rdar://problem/15827409>
++@@ -1141,6 +1149,10 @@
++ #if CONFIG_CPU_COUNTERS
++ 		mt_sleep();
++ #endif /* CONFIG_CPU_COUNTERS */
+++		if (arm64_platform_sleep_hook != NULL) {
+++			arm64_platform_sleep_hook(TRUE);
+++			arm_init_cpu(cpu_data_ptr, 0);
+++		}
++ 		/* ARM64-specific preparation */
++ #if APPLEVIRTUALPLATFORM
++ 		extern bool test_sleep_in_vm;
++@@ -1183,6 +1195,9 @@
++ 			*(volatile uint32_t *)(cpu_data_ptr->coresight_base[CORESIGHT_ED] + ARM_DEBUG_OFFSET_DBGPRCR) = 0;
++ 		}
++ 
+++		if (arm64_platform_sleep_hook != NULL) {
+++			arm64_platform_sleep_hook(FALSE);
+++		}
++ 		/* ARM64-specific preparation */
++ #if APPLEVIRTUALPLATFORM
++ 		arm64_prepare_for_sleep(true, cpu_data_ptr->cpu_number, ml_vtophys(reset_vector_vaddr));
+diff --git a/tests/check_rework.py b/tests/check_rework.py
+index ff59fc4..40a6632 100644
+--- a/tests/check_rework.py
++++ b/tests/check_rework.py
+@@ -76,7 +76,7 @@ def hosts(work):
+     bluetooth(work)
+     for name in ("gaokun_isa_emu_host", "gaokun_trackpad_host", "gaokun_usb_store_host", "gaokun_usb_media_host",
+                  "dcvs_host", "gaokun_dcvs_host", "gaokun_scan_fence_host", "gaokun_wifi_msi_host",
+-                 "gaokun_wc_frame_host", "gaokun_vm_fastpath_host", "gaokun_nvme_probe_host", "slbounce_host"):
++                 "gaokun_wc_frame_host", "gaokun_vm_fastpath_host", "gaokun_sleep_io_host", "gaokun_nvme_probe_host", "slbounce_host"):
+         c = name == "slbounce_host"
+         source = ROOT / "tests" / (name + (".c" if c else ".cpp"))
+         compiler = ["clang", "-std=c11"] if c else ["clang++", "-std=c++17"]
+diff --git a/tests/gaokun_sleep_io_host.cpp b/tests/gaokun_sleep_io_host.cpp
+new file mode 100644
+index 0000000..2535f4e
+--- /dev/null
++++ b/tests/gaokun_sleep_io_host.cpp
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "GaokunSleepIo.h"
++#include <cassert>
++#include <cstdio>
++#include <thread>
++
++int main() {
++    GaokunSleepIo io = {};
++    for (unsigned i = 0; i < 3; ++i) io.accept();
++    assert(io.get(io.outstanding)==3 && io.get(io.active[0])==0);
++    io.begin(1);
++    io.begin(2);
++    io.begin(3);
++    assert(io.get(io.outstanding)==3);
++    for (const auto &n : io.active) assert(io.get(n)==1);
++    io.finish(1,true);
++    io.finish(2,false);
++    assert(io.get(io.outstanding)==1 && io.get(io.active[2])==1);
++    io.finish(3,true);
++    assert(!io.get(io.outstanding) && io.get(io.failed)==1 && io.get(io.completed)==3);
++    auto worker = [&io](unsigned op) {
++        for (unsigned i=0; i<50000; ++i) {
++            io.accept();
++            io.begin(op);
++            assert(io.get(io.outstanding)>0 && io.get(io.active[op-1])>0);
++            io.finish(op,true);
++        }
++    };
++    std::thread a(worker,1), b(worker,2), c(worker,3);
++    a.join(); b.join(); c.join();
++    for (const auto &n : io.active) assert(!io.get(n));
++    assert(!io.get(io.outstanding) && io.get(io.completed)==150003 && io.get(io.failed)==1);
++    puts("PASS sleep I/O accounting");
++}
+diff --git a/tools/_lib/device.py b/tools/_lib/device.py
+index 0271083..c3fae94 100644
+--- a/tools/_lib/device.py
++++ b/tools/_lib/device.py
+@@ -89,6 +89,7 @@ def modules(tree, out, cc):
+         f"-I{OUT}",
+         f"-I{tree}/build/storage-abi/include",
+         f"-I{X}/kits/ArmSmmu4K",
++        f"-I{X}/src/UniXNU/drivers/ArmCpu",
+         f"-I{M}",
+         "-mgeneral-regs-only",
+         "-Wframe-larger-than=4096",
+@@ -314,6 +315,8 @@ def configure():
+                     output.write(f"diff --git a/{path} b/{path}\nnew file mode 100644\n"
+                                  f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n")
+                     output.writelines("+" + line + "\n" for line in lines)
++            # UniXNU/UniXNU #437, a1b7bf43. Leave the root domain sleep policy intact.
++            f.write("arm64-platform-sleep-hook.patch\n")
+             f.write("cpu8.patch\n")
+             f.write("pmap-slice.patch\n")
+             f.write("login-osk.patch\nwifi-service.patch\n")
