@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI81 Gaokun3 26C62 timer wake cleanup
+run-name: CI82 Gaokun3 26C62 USB cover teardown
 on: workflow_dispatch
 permissions:
   contents: read
@@ -155,6 +155,10 @@ jobs:
           timer_return_tree=$(git write-tree)
           test "$timer_return_tree" = 571b447543ad5ad84a85ce74ce2394687844dc24
           echo "timer_return_tree=$timer_return_tree" >> ../sources.txt
+          git apply --index --whitespace=nowarn ../bindings/ci82-cover.patch
+          cover_tree=$(git write-tree)
+          test "$cover_tree" = b7e93075a406c9e069b20f6fa436044c0cbb5d88
+          echo "cover_tree=$cover_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"
