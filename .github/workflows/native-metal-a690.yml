@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI78 Gaokun3 26C62 bounded repeat sleep
+run-name: CI79 Gaokun3 26C62 explicit software sleep
 on: workflow_dispatch
 permissions:
   contents: read
@@ -143,6 +143,10 @@ jobs:
           repeat_tree=$(git write-tree)
           test "$repeat_tree" = b9ed5729db7bc6587f1590d5cf7bbe4d01497eb1
           echo "repeat_tree=$repeat_tree" >> ../sources.txt
+          git apply --index --whitespace=nowarn ../bindings/ci79-native.patch
+          native_sleep_tree=$(git write-tree)
+          test "$native_sleep_tree" = 5b990c36becdf9881603d889c91bbc5b55968180
+          echo "native_sleep_tree=$native_sleep_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"

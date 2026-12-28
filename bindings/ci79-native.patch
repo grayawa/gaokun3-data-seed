@@ -1,0 +1,349 @@
+diff --git a/board/gaokun3/native/GaokunBacklightSysctl.c b/board/gaokun3/native/GaokunBacklightSysctl.c
+index 47e39e8..3c0a6af 100644
+--- a/board/gaokun3/native/GaokunBacklightSysctl.c
++++ b/board/gaokun3/native/GaokunBacklightSysctl.c
+@@ -66,6 +66,7 @@ static int gaokun_snapshot_out(struct sysctl_req *req, char *text, size_t capaci
+ 
+ #if GK3_MAIN
+ // Only the button worker performs MMIO. A read never starts the probe.
++extern int gaokun_nap_native(void);
+ extern int gaokun_pon_request(int);
+ static int gaokun_pon_sysctl SYSCTL_HANDLER_ARGS {
+ #pragma unused(oidp, arg1, arg2)
+@@ -73,6 +74,7 @@ static int gaokun_pon_sysctl SYSCTL_HANDLER_ARGS {
+     int value = gaokun_pon_request(0), changed = 0;
+     int rc = sysctl_io_number(req, value, sizeof value, &value, &changed);
+     if (rc || !changed) return rc;
++    if (gaokun_nap_native()) return EBUSY;
+     if (value < 1 || value > 5) return EINVAL;
+     return gaokun_pon_request(value) ? EBUSY : 0;
+ }
+@@ -154,6 +156,7 @@ static int gaokun_drain_check_sysctl SYSCTL_HANDLER_ARGS {
+     const int error = sysctl_io_number(req, value, sizeof value, &value, &changed);
+     if (error || !changed) return error;
+     if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
++    if (gaokun_nap_native()) return EBUSY;
+     if (value == 1) gaokun_drain_check();
+     else if (value == 2) gaokun_pause_check();
+     else if (value == 3) return gaokun_flush_check() ? EBUSY : 0;
+diff --git a/board/gaokun3/native/GaokunNap.h b/board/gaokun3/native/GaokunNap.h
+index 4a4d435..83b0b9e 100644
+--- a/board/gaokun3/native/GaokunNap.h
++++ b/board/gaokun3/native/GaokunNap.h
+@@ -21,8 +21,8 @@ public:
+     unsigned previous() const { return __atomic_load_n(&completed,__ATOMIC_ACQUIRE); }
+     // Only a completed return may be retired. Never clear write tracking,
+     // failed admissions or timeouts. Each new attempt needs a fresh flush.
+-    template<class Check> bool recycle(unsigned entries, Check check) {
+-        if (!entries || entries >= 3 || !change(Returned,Recycling)) return false;
++    template<class Check> bool recycle(unsigned entries, Check check, bool repeat=false) {
++        if (!entries || entries >= (repeat ? UINT32_MAX/8 : 3u) || !change(Returned,Recycling)) return false;
+         if (entries != previous()+1 || !check()) {
+             (void)change(Recycling,Returned);
+             return false;
+@@ -47,6 +47,11 @@ public:
+         const auto old=load(), next=timed(Prepared,now,3000000u);
+         return next && !dirty() && (old&mask)<=Prepared && change(old,next);
+     }
++    // Drop only an unconsumed preparation. Never reset an accepted demand.
++    void cancelPreparation() {
++        const auto old=load();
++        if ((old&mask)==Prepared || (old&mask)==Armed) (void)change(old,Idle);
++    }
+     bool arm(uint64_t now) {
+         const auto old=load(), next=timed(Armed,now,5000000u);
+         return next && !dirty() && (old&mask)==Prepared && live(old,now) && change(old,next);
+diff --git a/board/gaokun3/native/GaokunNvme.cpp b/board/gaokun3/native/GaokunNvme.cpp
+index 2d3cd03..0cc050a 100644
+--- a/board/gaokun3/native/GaokunNvme.cpp
++++ b/board/gaokun3/native/GaokunNvme.cpp
+@@ -543,6 +543,11 @@ const char *diagnose(GaokunNvme::Report &r, uint32_t *pages) {
+     return GaokunNvme::probeGpt(*activeBus, r, pages);
+ }
+ 
++#if GK3_MAIN
++// One internal root provider per boot. Never hold this lock during a wait.
++IOLock *napDeviceLock;
++GaokunNvmeBlock *napDevice;
++#endif
+ bool internalPublished = false;
+ bool externalPublished = false;
+ bool storageDecided = false;
+@@ -586,6 +591,12 @@ const char *publishVerifiedBlockDevice(QueueT &queue, GaokunNvme::Report &r,
+            r.writeEnable ? 1U : 0U, r.writeSlot,
+            (unsigned long long)r.writeStart, (unsigned long long)r.writeBlocks);
+     storageReady();
++#if GK3_MAIN
++    if (isInternalNvme) {
++        napDevice=device;
++        __atomic_store_n(&napDeviceLock,IOLockAlloc(),__ATOMIC_RELEASE);
++    }
++#endif
+     device->registerService(kIOServiceAsynchronous);
+     const char *failure = device->serve(queue, requests, servedReadBytes, servedWriteBytes, isInternalNvme);
+     printf("[%s] serve exited: %s\n", logTag, failure ? failure : "ok");
+@@ -593,6 +604,13 @@ const char *publishVerifiedBlockDevice(QueueT &queue, GaokunNvme::Report &r,
+     __atomic_store_n(&publishedEspSlot, 0U, __ATOMIC_RELEASE);
+     __atomic_store_n(&gk_storage_verified, 0u, __ATOMIC_RELEASE);
+     __atomic_store_n(&GkImages::provider, (IOService *)nullptr, __ATOMIC_RELEASE);
++#if GK3_MAIN
++    if (isInternalNvme && napDeviceLock) {
++        IOLockLock(napDeviceLock);
++        napDevice=nullptr;
++        IOLockUnlock(napDeviceLock);
++    }
++#endif
+     device->terminate();
+     device->release();
+     return failure;
+@@ -1297,7 +1315,7 @@ extern "C" int gaokun_pon_recycle(void);
+ extern "C" int gaokun_nap_recycle(void);
+ extern "C" int gaokun_nap_recycle(void) {
+     unsigned rounds=0;
+-    if (!PE_parse_boot_argn("gkr",&rounds,sizeof(rounds)) || rounds!=3 ||
++    if (!PE_parse_boot_argn("gkr",&rounds,sizeof(rounds)) || (rounds!=3 && rounds!=4) ||
+         !gaokun_nap_enabled() || gNap.phase(0)!=GaokunNap::Returned) return -1;
+     const auto &s=armcpu_sleep_stats;
+     const unsigned entries=s.entries;
+@@ -1318,7 +1336,7 @@ extern "C" int gaokun_nap_recycle(void) {
+                    s.asleep_ticks>=57600000 && s.asleep_ticks<76800000 && !gaokun_pon_request(0);
+         return gaokun_nap_seconds()==20 && s.last_reason==ArmcpuWakeSource &&
+                s.last_intid==513 && s.asleep_ticks<384000000 && gaokun_pon_recycle();
+-    }) ? 0 : -1;
++    },rounds==4) ? 0 : -1;
+ }
+ 
+ static bool gaokun_nap_ready() {
+@@ -1339,11 +1357,84 @@ extern "C" int gaokun_nap_arm(void) {
+     }
+     return gNap.arm(DrainClock{19200000}.us()) ? 0 : -1;
+ }
++extern "C" int gaokun_nap_native(void);
++extern "C" int gaokun_nap_begin(void);
++extern "C" void gaokun_nap_end(void);
++static thread_t napOwner;
++static unsigned napStage;
++
++extern "C" int gaokun_nap_native(void) {
++    unsigned mode=0;
++    return PE_parse_boot_argn("gkr",&mode,sizeof(mode)) && mode==4 && gaokun_nap_enabled();
++}
++
++static bool napPonStep(int mode,int expected) {
++    if (gaokun_pon_request(mode)) return false;
++    for (unsigned i=0;i<100;i++) {
++        IOSleep(5);
++        if (gaokun_pon_request(0)==expected) return true;
++    }
++    return false;
++}
++
++static bool napPostFlush() {
++    auto *lock=__atomic_load_n(&napDeviceLock,__ATOMIC_ACQUIRE);
++    if (!lock) return false;
++    IOLockLock(lock);
++    const bool posted=napDevice && napDevice->postSleepFlush();
++    IOLockUnlock(lock);
++    return posted;
++}
++
++static bool napPrepareDemand() {
++    __atomic_store_n(&napStage,1u,__ATOMIC_RELAXED);
++    for (unsigned i=0;i<100 && !gSleepIo.drain.idle();i++) IOSleep(1);
++    if (!gSleepIo.drain.idle()) return false;
++    if (gNap.phase(0)==GaokunNap::Returned && gaokun_nap_recycle()) return false;
++    if (gNap.phase(0)!=GaokunNap::Idle) return false;
++    if (gaokun_nap_seconds()==20 && !gaokun_pon_nap_ready()) {
++        __atomic_store_n(&napStage,2u,__ATOMIC_RELAXED);
++        // PON Checked (owner, gate, parent) then direct listener armed.
++        if (!gaokun_pon_request(0) && !napPonStep(1,(25<<16)|4)) return false;
++        if (gaokun_pon_request(0)!=((25<<16)|4) || !napPonStep(5,(1<<16)|3)) return false;
++    }
++    __atomic_store_n(&napStage,3u,__ATOMIC_RELAXED);
++    if (!gaokun_nap_ready()) return false;
++    for (unsigned retry=0;retry<4;retry++) {
++        __atomic_store_n(&napStage,4u,__ATOMIC_RELAXED);
++        if (!napPostFlush()) { IOSleep(5); continue; }
++        __atomic_store_n(&napStage,5u,__ATOMIC_RELAXED);
++        for (unsigned i=0;i<200 && !gSleepIo.drain.idle();i++) IOSleep(1);
++        if (!gSleepIo.drain.idle()) return false;
++        if (!gaokun_nap_arm()) return true;
++        gNap.cancelPreparation();
++    }
++    return false;
++}
++
++extern "C" void gaokun_nap_end(void) {
++    gNap.cancelPreparation();
++    __atomic_store_n(&napOwner,THREAD_NULL,__ATOMIC_RELEASE);
++}
++
++extern "C" int gaokun_nap_begin(void) {
++    thread_t empty=THREAD_NULL;
++    if (!__atomic_compare_exchange_n(&napOwner,&empty,current_thread(),false,
++                                      __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return 0;
++    if (!napPrepareDemand()) {
++        gaokun_nap_end();
++        return 0;
++    }
++    __atomic_store_n(&napStage,6u,__ATOMIC_RELAXED);
++    return 1;
++}
++
+ extern "C" int gaokun_nap_policy(int software,int finalCheck) {
+     return software && gaokun_nap_ready() &&
+         gNap.allows(DrainClock{19200000}.us(),true,finalCheck!=0);
+ }
+ extern "C" int gaokun_nap_queue(void) {
++    if (gaokun_nap_native() && __atomic_load_n(&napOwner,__ATOMIC_ACQUIRE)!=current_thread()) return 0;
+     return gaokun_nap_ready() && gSleepIo.drain.idle() && gNap.queue(DrainClock{19200000}.us());
+ }
+ extern "C" void gaokun_nap_pm(unsigned error) {
+@@ -1363,11 +1454,12 @@ extern "C" void gaokun_nap_finish(void) { gNap.finish(); }
+ extern "C" int gaokun_nap_read(char *text,size_t cap) {
+     const auto &s=armcpu_sleep_stats;
+     const int n=snprintf(text,cap,
+-        "v=2 enabled=%u state=%u dirty=%u idle=%u intid=%u spurious=%u masked=%u checks=%u err=%u continued=%u seconds=%u previous=%u",
++        "v=2 enabled=%u state=%u dirty=%u idle=%u intid=%u spurious=%u masked=%u checks=%u err=%u continued=%u seconds=%u previous=%u stage=%u",
+         gaokun_nap_enabled(),gNap.phase(DrainClock{19200000}.us()),unsigned(gNap.dirty()),
+         unsigned(gSleepIo.drain.idle()),s.last_intid,s.spurious,s.masked,
+         __atomic_load_n(&gNapChecks,__ATOMIC_RELAXED),__atomic_load_n(&gNapLastError,__ATOMIC_RELAXED),
+-        __atomic_load_n(&gNapContinued,__ATOMIC_ACQUIRE),gaokun_nap_seconds(),gNap.previous());
++        __atomic_load_n(&gNapContinued,__ATOMIC_ACQUIRE),gaokun_nap_seconds(),gNap.previous(),
++        __atomic_load_n(&napStage,__ATOMIC_RELAXED));
+     return n>0 && size_t(n)<cap ? n+1 : 0;
+ }
+ 
+diff --git a/board/gaokun3/native/GaokunNvmeBlock.h b/board/gaokun3/native/GaokunNvmeBlock.h
+index 2c04ef3..58d8c6e 100644
+--- a/board/gaokun3/native/GaokunNvmeBlock.h
++++ b/board/gaokun3/native/GaokunNvmeBlock.h
+@@ -10,6 +10,7 @@
+ #if GK3_MAIN
+ #include "GaokunSleepIo.h"
+ #include "GaokunNap.h"
++extern "C" int gaokun_flush_check(void);
+ static GaokunNap gNap = {};
+ static GaokunSleepIo gSleepIo = {};
+ static void gaokun_pause_dispatch();
+@@ -100,6 +101,25 @@ public:
+     IOReturn getWriteCacheState(bool *v) override { *v = false; return kIOReturnSuccess; }
+     IOReturn setWriteCacheState(bool) override { return kIOReturnUnsupported; }
+ 
++#if GK3_MAIN
++private:
++    // Device-owned storage remains valid if the caller times out. The
++    // worker completes and releases the drain count under this same lock.
++    Request sleepFlush = {};
++public:
++    bool postSleepFlush() {
++        if (!rwEnabled || current_thread()==worker) return false;
++        IOLockLock(lock);
++        const bool ok=online && !head && gSleepIo.drain.idle() && !gaokun_flush_check();
++        if (ok) {
++            sleepFlush={nullptr, {}, 0, 0, nullptr, Op::Flush, false, false};
++            enqueueNvmeRequest(&sleepFlush);
++        }
++        IOLockUnlock(lock);
++        return ok;
++    }
++#endif
++
+     IOReturn doSynchronizeCache() override {
+         if (!rwEnabled) return kIOReturnSuccess;
+         if (current_thread() == worker) return kIOReturnNotReady;
+diff --git a/board/gaokun3/patches/xnu/gaokun-nap.patch b/board/gaokun3/patches/xnu/gaokun-nap.patch
+index 995d67f..ada9f05 100644
+--- a/board/gaokun3/patches/xnu/gaokun-nap.patch
++++ b/board/gaokun3/patches/xnu/gaokun-nap.patch
+@@ -1,18 +1,35 @@
+ --- a/iokit/Kernel/IOPMrootDomain.cpp
+ +++ b/iokit/Kernel/IOPMrootDomain.cpp
+-@@ -565,6 +565,11 @@
++@@ -565,6 +565,14 @@
+  
+  static uint32_t         gNoIdleFlag = 0;
+  static uint32_t         gSleepDisabledFlag = 0;
+ +extern "C" unsigned gaokun_nap_enabled(void);
+ +extern "C" int gaokun_nap_policy(int software, int finalCheck);
+ +extern "C" int gaokun_nap_queue(void);
+++extern "C" int gaokun_nap_native(void);
+++extern "C" int gaokun_nap_begin(void);
+++extern "C" void gaokun_nap_end(void);
+ +extern "C" int gaokun_nap_continue(void);
+ +extern "C" void gaokun_nap_pm(unsigned error);
+  static uint32_t         gSwdPanic = 1;
+  static uint32_t         gSwdSleepTimeout = 0;
+  static uint32_t         gSwdWakeTimeout = 0;
+-@@ -3026,7 +3031,11 @@
++@@ -3020,2 +3028,12 @@
+++	// Only prepare an explicit software request outside the PM gate.
+++	// Keep all gated continuations and other sleep reasons non-blocking.
+++	if (gaokun_nap_native()) {
+++		if (!gIOPMWorkLoop || gIOPMWorkLoop->inGate() || !gaokun_nap_begin()) {
+++			return kIOReturnNotPermitted;
+++		}
+++		IOReturn result = privateSleepSystem(kIOPMSleepReasonSoftware);
+++		gaokun_nap_end();
+++		return result;
+++	}
++-	return privateSleepSystem( kIOPMSleepReasonSoftware);
+++	return privateSleepSystem(kIOPMSleepReasonSoftware);
++ }
++@@ -3026,7 +3044,11 @@
+  {
+  	/* Called from both gated and non-gated context */
+  
+@@ -25,7 +42,7 @@
+  		return kIOReturnNotPermitted;
+  	}
+  
+-@@ -7809,7 +7818,11 @@
++@@ -7809,7 +7831,11 @@
+  	// Conditions that prevent idle and demand system sleep.
+  
+  	do {
+@@ -38,7 +55,7 @@
+  			err = kPMConfigPreventSystemSleep;
+  			break;
+  		}
+-@@ -7903,6 +7916,9 @@
++@@ -7903,6 +7929,9 @@
+  		}
+  	}while (false);
+  
+@@ -48,7 +65,7 @@
+  	if (err) {
+  		DLOG("System sleep prevented by %s\n", getSystemSleepPreventerString(err));
+  		return false;
+-@@ -9345,7 +9361,21 @@
++@@ -9345,7 +9374,21 @@
+  			}
+  
+  			if (checkSystemCanSleep(newSleepReason)) {
+diff --git a/tests/gaokun_nap_host.cpp b/tests/gaokun_nap_host.cpp
+index 80c7575..3bc1f05 100644
+--- a/tests/gaokun_nap_host.cpp
++++ b/tests/gaokun_nap_host.cpp
+@@ -94,6 +94,21 @@ int main() {
+         assert(a.phase(30000006)==(pass?N::Returned:N::Rejected));
+         assert(!a.prepare(30000007) && !a.arm(30000008) && !a.queue(30000009));
+     }
++    N native{};
++    for (unsigned i=1;i<=1000;i++) {
++        assert(native.prepare(1));
++        native.cancelPreparation();
++        assert(!native.arm(2));
++        assert(native.prepare(3) && native.arm(4));
++        native.cancelPreparation();
++        assert(!native.queue(5));
++        assert(native.prepare(6) && native.arm(7) && native.queue(8));
++        native.cancelPreparation();
++        assert(native.continueSleep(9) && native.enter(10,true));
++        native.finish();
++        assert(!native.recycle(UINT32_MAX/8,[]{return true;},true));
++        assert(native.recycle(i,[]{return true;},true));
++    }
+     N repeat{};
+     assert(!repeat.recycle(1,[]{return true;}));
+     for (unsigned cycle=0; cycle<3; ++cycle) {
