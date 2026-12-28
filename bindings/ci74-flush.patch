@@ -1,0 +1,273 @@
+diff --git a/board/gaokun3/native/GaokunBacklightSysctl.c b/board/gaokun3/native/GaokunBacklightSysctl.c
+index 25b2e62..1fb95b7 100644
+--- a/board/gaokun3/native/GaokunBacklightSysctl.c
++++ b/board/gaokun3/native/GaokunBacklightSysctl.c
+@@ -104,6 +104,17 @@ SYSCTL_PROC(_kern, OID_AUTO, gaokun_sleep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG
+ extern int gaokun_drain_read(char *, size_t);
+ extern void gaokun_drain_check(void);
+ extern void gaokun_pause_check(void);
++extern int gaokun_flush_check(void);
++extern int gaokun_flush_read(char *, size_t);
++static int gaokun_flush_sysctl SYSCTL_HANDLER_ARGS {
++#pragma unused(oidp, arg1, arg2)
++    if (req->newptr || kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
++    char text[256];
++    const int n = gaokun_flush_read(text, sizeof(text));
++    return gaokun_snapshot_out(req, text, sizeof(text), n);
++}
++SYSCTL_PROC(_kern, OID_AUTO, gaokun_flush, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++            NULL, 0, gaokun_flush_sysctl, "A", "Internal NVMe flush and quiet-window counters");
+ extern int gaokun_pause_read(char *, size_t);
+ static int gaokun_pause_sysctl SYSCTL_HANDLER_ARGS {
+ #pragma unused(oidp, arg1, arg2)
+@@ -133,12 +144,13 @@ static int gaokun_drain_check_sysctl SYSCTL_HANDLER_ARGS {
+     if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+     if (value == 1) gaokun_drain_check();
+     else if (value == 2) gaokun_pause_check();
++    else if (value == 3) return gaokun_flush_check() ? EBUSY : 0;
+     else return EINVAL;
+     return 0;
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, gaokun_drain_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+             NULL, 0, gaokun_drain_check_sysctl, "I",
+-            "Root: 1 observes quiet, 2 delays dispatch for up to 2 ms plus scheduler latency.");
++            "Root: 1 observes quiet, 2 pauses dispatch, 3 requests a 2 ms hold after the next internal flush within 3 s.");
+ #endif
+ 
+ extern int gaokun_cadence_read(char *, size_t);
+diff --git a/board/gaokun3/native/GaokunNvme.cpp b/board/gaokun3/native/GaokunNvme.cpp
+index ffe571c..5048b1d 100644
+--- a/board/gaokun3/native/GaokunNvme.cpp
++++ b/board/gaokun3/native/GaokunNvme.cpp
+@@ -587,7 +587,7 @@ const char *publishVerifiedBlockDevice(QueueT &queue, GaokunNvme::Report &r,
+            (unsigned long long)r.writeStart, (unsigned long long)r.writeBlocks);
+     storageReady();
+     device->registerService(kIOServiceAsynchronous);
+-    const char *failure = device->serve(queue, requests, servedReadBytes, servedWriteBytes);
++    const char *failure = device->serve(queue, requests, servedReadBytes, servedWriteBytes, isInternalNvme);
+     printf("[%s] serve exited: %s\n", logTag, failure ? failure : "ok");
+     __atomic_store_n(&status, failure ? failure : "stopped", __ATOMIC_RELEASE);
+     __atomic_store_n(&publishedEspSlot, 0U, __ATOMIC_RELEASE);
+@@ -1279,6 +1279,36 @@ bool deferPeriodicLog() {
+ }
+ } // namespace
+ 
++static __attribute__((noinline)) bool gaokun_flush_begin() {
++    DrainClock clock{19200000};
++    return gSleepIo.drain.beginFlush(clock);
++}
++
++static __attribute__((noinline)) void gaokun_flush_end(bool ok) {
++    DrainClock clock{19200000};
++    gSleepIo.drain.endFlush(clock,ok);
++}
++
++extern "C" int gaokun_flush_check(void);
++extern "C" int gaokun_flush_check(void) {
++    DrainClock clock = {};
++    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(clock.hz));
++    return gSleepIo.drain.requestFlush(clock) ? 0 : -1;
++}
++
++extern "C" int gaokun_flush_read(char *, size_t);
++extern "C" int gaokun_flush_read(char *text, size_t cap) {
++    using D = GaokunSleepDrain;
++    const auto &d = gSleepIo.drain;
++    const uint64_t ticket=d.flushTicket();
++    const int n = snprintf(text, cap,
++        "v=1 ticket=%u flushed=%u held=%u interrupted=%u timeout=%u failed=%u busy=%u offline=%u",
++        ticket==UINT64_MAX ? 2u : unsigned(ticket!=0), d.flushed(), d.flushTotal(D::Quiet),
++        d.flushTotal(D::Interrupted), d.flushTotal(D::Timeout), d.flushTotal(D::Failed),
++        d.flushTotal(D::Busy), d.flushTotal(D::Offline));
++    return n > 0 && size_t(n) < cap ? n+1 : 0;
++}
++
+ static void gaokun_pause_dispatch() {
+     DrainClock clock{19200000};
+     gSleepIo.drain.beforeDispatch(clock);
+diff --git a/board/gaokun3/native/GaokunNvmeBlock.h b/board/gaokun3/native/GaokunNvmeBlock.h
+index 6c297f3..a957840 100644
+--- a/board/gaokun3/native/GaokunNvmeBlock.h
++++ b/board/gaokun3/native/GaokunNvmeBlock.h
+@@ -11,6 +11,8 @@
+ #include "GaokunSleepIo.h"
+ static GaokunSleepIo gSleepIo = {};
+ static void gaokun_pause_dispatch();
++static bool gaokun_flush_begin();
++static void gaokun_flush_end(bool);
+ #endif
+ 
+ class GaokunNvmeBlock : public IOBlockStorageDevice {
+@@ -149,7 +151,10 @@ public:
+ 
+     template <typename QueueT>
+     const char *serve(QueueT &q, uint32_t &requests,
+-                      uint64_t &readBytes, uint64_t &writeBytes) {
++                      uint64_t &readBytes, uint64_t &writeBytes, bool internal) {
++#if !GK3_MAIN
++        (void)internal;
++#endif
+         const char *failure = nullptr;
+         for (;;) {
+             IOLockLock(lock);
+@@ -171,7 +176,13 @@ public:
+             gSleepIo.begin(sleepOp);
+ #endif
+             if (req->op == Op::Flush) {
++#if GK3_MAIN
++                const bool probe = internal && !failure && gSleepIo.drain.flushTicket() && gaokun_flush_begin();
++#endif
+                 if (!failure) failure = q.flush();
++#if GK3_MAIN
++                if (probe) gaokun_flush_end(!failure);
++#endif
+                 IOLockLock(lock);
+                 if (failure) online = false;
+                 req->success = !failure;
+diff --git a/board/gaokun3/native/GaokunSleepDrain.h b/board/gaokun3/native/GaokunSleepDrain.h
+index d13e67c..943db92 100644
+--- a/board/gaokun3/native/GaokunSleepDrain.h
++++ b/board/gaokun3/native/GaokunSleepDrain.h
+@@ -15,6 +15,13 @@ class GaokunSleepDrain {
+     uint32_t pauseTotals[6], delayedBlocks, deferredTicks, resumedBlocks;
+     uint32_t state;
+     uint32_t totals[6];
++    uint64_t flushUntil;
++    uint32_t flushTotals[6], flushCompleted;
++
++    void reportFlush(unsigned result) {
++        __atomic_fetch_add(&flushTotals[result],1u,__ATOMIC_RELAXED);
++        __atomic_store_n(&flushUntil,0u,__ATOMIC_RELEASE);
++    }
+ 
+     void enter(bool log) {
+         uint32_t old = load();
+@@ -56,6 +63,67 @@ public:
+     unsigned deferred() const { return __atomic_load_n(&deferredTicks, __ATOMIC_RELAXED); }
+     unsigned resumed() const { return __atomic_load_n(&resumedBlocks, __ATOMIC_RELAXED); }
+ 
++    // Arm one normal NVMe Flush for at most three seconds. No device
++    // pointers or requests are handed to the observer. Only the actual
++    // consumer can acquire a reservation, with its own request counted.
++    uint64_t flushTicket() const { return __atomic_load_n(&flushUntil,__ATOMIC_ACQUIRE); }
++    unsigned flushTotal(Result r) const { return __atomic_load_n(&flushTotals[r],__ATOMIC_RELAXED); }
++    unsigned flushed() const { return __atomic_load_n(&flushCompleted,__ATOMIC_RELAXED); }
++    template<class Clock> bool requestFlush(Clock &clock) {
++        if (failed() || running() || !clock.ready()) return false;
++        const uint64_t now=clock.us();
++        uint64_t old=flushTicket();
++        if (old && now<old) return false;
++        if (!__atomic_compare_exchange_n(&flushUntil,&old,now+3000000u,false,
++                                         __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return false;
++        if (old) __atomic_fetch_add(&flushTotals[Timeout],1u,__ATOMIC_RELAXED);
++        return true;
++    }
++    template<class Clock> bool beginFlush(Clock &clock) {
++        uint64_t until=flushTicket();
++        if (!until || until==UINT64_MAX ||
++            !__atomic_compare_exchange_n(&flushUntil,&until,UINT64_MAX,false,
++                                         __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return false;
++        if (!clock.ready()) { reportFlush(Offline); return false; }
++        if (clock.us()>=until) { reportFlush(Timeout); return false; }
++        uint32_t expected=1u;
++        if (!__atomic_compare_exchange_n(&state,&expected,owner|valid|1u,false,
++                                         __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
++            reportFlush((expected & fault) ? Failed : Busy);
++            return false;
++        }
++        return true;
++    }
++    // Same worker, no queue lock held. Preserve the device's result. Any
++    // arrival, even a journal write that already ended, invalidates valid.
++    template<class Clock> void endFlush(Clock &clock, bool ok) {
++        Result result=Failed;
++        if (ok) {
++            __atomic_fetch_add(&flushCompleted,1u,__ATOMIC_RELAXED);
++            if (!clock.ready()) result=Offline;
++            else {
++                const uint64_t start=clock.us();
++                __atomic_store_n(&resumeUs,start+2000u,__ATOMIC_RELEASE);
++                uint32_t expected=owner|valid|1u;
++                result=Interrupted;
++                if (__atomic_compare_exchange_n(&state,&expected,owner|valid|1u|pauseBit,false,
++                                                __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
++                    result=Timeout;
++                    if (clock.us()-start<=500u) {
++                        clock.wait();
++                        const uint64_t elapsed=clock.us()-start;
++                        if (elapsed>=2000u && elapsed<=20000u)
++                            result=clock.ready() ? Quiet : Offline;
++                    }
++                }
++            }
++        }
++        const uint32_t last=__atomic_fetch_and(&state,~(owner|valid|pauseBit),__ATOMIC_ACQ_REL);
++        if (last & fault) result=Failed;
++        else if (result==Quiet && last!=(owner|valid|pauseBit|1u)) result=Interrupted;
++        reportFlush(result);
++    }
++
+     // Only periodic console/HUD sampling may be deferred. Stream bytes
+     // stay pending. All other writers retain the original nonblocking path.
+     template<class Clock> bool deferPeriodic(Clock &clock) {
+diff --git a/tests/gaokun_sleep_drain_host.cpp b/tests/gaokun_sleep_drain_host.cpp
+index 1702290..4505f62 100644
+--- a/tests/gaokun_sleep_drain_host.cpp
++++ b/tests/gaokun_sleep_drain_host.cpp
+@@ -109,7 +109,56 @@ static void pauseTests() {
+     puts("PASS bounded pause, FIFO dispatch, journal priority, stalled clock and recovery");
+ }
+ 
++static void flushTests() {
++    for (unsigned i=0; i<12; ++i) {
++        D d={};
++        unsigned waits=0;
++        auto action=[&](auto &clock) {
++            ++waits;
++            assert(d.armed() && d.running() && d.blocks()==1);
++            if(i==1) d.acceptBlock();
++            if(i==2) { d.startLog(); d.endLog(true); }
++            if(i==3) clock.online=false;
++            if(i==4) clock.now+=22000;
++        };
++        Clock<decltype(action)> c{action};
++        assert(!d.beginFlush(c));
++        assert(d.requestFlush(c) && !d.requestFlush(c));
++        if(i==5) c.now+=3000000;
++        if(i==6) c.online=false;
++        if(i==7) d.startLog();
++        if(i==8) d.acceptBlock();
++        d.acceptBlock();
++        const bool claimed=d.beginFlush(c);
++        assert(claimed==(i<5 || i>=9));
++        if(i==7) d.endLog(true);
++        if(claimed) {
++            assert(!d.beginFlush(c) && !d.requestFlush(c));
++            assert(d.running() && !d.armed());
++            if(i==9) { d.startLog(); d.endLog(true); }
++            if(i==10) { d.acceptBlock(); d.complete(true); }
++            d.endFlush(c,i!=11);
++        }
++        assert(!d.flushTicket() && !d.armed() && !d.running());
++        assert(d.flushed()==unsigned(claimed && i!=11));
++        assert(waits==unsigned(i<5));
++        const D::Result results[]={D::Quiet,D::Interrupted,D::Interrupted,D::Offline,D::Timeout,
++            D::Timeout,D::Offline,D::Busy,D::Busy,D::Interrupted,D::Interrupted,D::Failed};
++        assert(d.flushTotal(results[i])==1);
++        d.complete(i!=11);
++        if(i==1 || i==8) d.complete(true);
++        assert(d.failed()==(i==11) && !d.blocks() && !d.logging());
++        c.online=true;
++        assert(d.requestFlush(c)==(i!=11));
++        if (i==0) {
++            c.now+=3000001;
++            assert(d.requestFlush(c) && d.flushTotal(D::Timeout)==1);
++        }
++    }
++    puts("PASS NVMe flush, overlap, revocation, failure and expiry");
++}
+ int main() {
++    flushTests();
+     pauseTests();
+     GaokunSleepIo io = {};
+     auto &gate = io.drain;
