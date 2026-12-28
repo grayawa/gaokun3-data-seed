@@ -1,0 +1,353 @@
+diff --git a/board/gaokun3/native/GaokunBacklightSysctl.c b/board/gaokun3/native/GaokunBacklightSysctl.c
+index b5e2a64..4e2e88c 100644
+--- a/board/gaokun3/native/GaokunBacklightSysctl.c
++++ b/board/gaokun3/native/GaokunBacklightSysctl.c
+@@ -78,6 +78,18 @@ SYSCTL_PROC(_kern, OID_AUTO, gaokun_sleep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG
+ 
+ extern int gaokun_drain_read(char *, size_t);
+ extern void gaokun_drain_check(void);
++extern void gaokun_pause_check(void);
++extern int gaokun_pause_read(char *, size_t);
++static int gaokun_pause_sysctl SYSCTL_HANDLER_ARGS {
++#pragma unused(oidp, arg1, arg2)
++    if (req->newptr) return EPERM;
++    char text[320];
++    int n = gaokun_pause_read(text, sizeof(text));
++    return gaokun_snapshot_out(req, text, sizeof(text), n);
++}
++SYSCTL_PROC(_kern, OID_AUTO, gaokun_pause, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++            NULL, 0, gaokun_pause_sysctl, "A", "Bounded storage dispatch pause counters");
++
+ static int gaokun_drain_sysctl SYSCTL_HANDLER_ARGS {
+ #pragma unused(oidp, arg1, arg2)
+     if (req->newptr) return EPERM;
+@@ -94,13 +106,14 @@ static int gaokun_drain_check_sysctl SYSCTL_HANDLER_ARGS {
+     const int error = sysctl_io_number(req, value, sizeof value, &value, &changed);
+     if (error || !changed) return error;
+     if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+-    if (value != 1) return EINVAL;
+-    gaokun_drain_check();
++    if (value == 1) gaokun_drain_check();
++    else if (value == 2) gaokun_pause_check();
++    else return EINVAL;
+     return 0;
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, gaokun_drain_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+             NULL, 0, gaokun_drain_check_sysctl, "I",
+-            "Write 1 as root for one abortable quiet check. Read kern.gaokun_drain for results.");
++            "Root: 1 observes quiet, 2 delays dispatch for up to 2 ms plus scheduler latency.");
+ #endif
+ 
+ extern int gaokun_cadence_read(char *, size_t);
+diff --git a/board/gaokun3/native/GaokunNvme.cpp b/board/gaokun3/native/GaokunNvme.cpp
+index 6f1059b..ffe571c 100644
+--- a/board/gaokun3/native/GaokunNvme.cpp
++++ b/board/gaokun3/native/GaokunNvme.cpp
+@@ -228,11 +228,21 @@ void setLogState(const char *state) {
+     __atomic_store_n(&logState, state, __ATOMIC_RELEASE);
+ }
+ 
+-bool beginLog() {
++#if GK3_MAIN
++bool deferPeriodicLog();
++#endif
++bool beginLog(bool periodic = false) {
++#if !GK3_MAIN
++    (void)periodic;
++#endif
+     if (!__atomic_load_n(&logging, __ATOMIC_ACQUIRE) ||
+         __atomic_test_and_set(&recording, __ATOMIC_ACQUIRE)) return false;
+     if (__atomic_load_n(&logging, __ATOMIC_ACQUIRE)) {
+ #if GK3_MAIN
++        if (periodic && gSleepIo.drain.armed() && deferPeriodicLog()) {
++            __atomic_clear(&recording, __ATOMIC_RELEASE);
++            return false;
++        }
+         gSleepIo.drain.startLog();
+ #endif
+         return true;
+@@ -331,7 +341,7 @@ extern "C" void gaokun_mount_summary(char *,size_t);
+ extern "C" void gaokun_preempt_summary(char *,size_t);
+ extern "C" void gaokun_log_tick(char (*rows)[96], unsigned count) {
+     const uint64_t now = LogIO::ms();
+-    if (!beginLog()) return;
++    if (!beginLog(true)) return;
+     if (now - lastTick < 2000) { endLog(true); return; }
+     lastTick = now;
+     LogIO io{now + 200};
+@@ -1261,9 +1271,39 @@ struct DrainClock {
+         return (ticks / hz) * 1000000u + ((ticks % hz) * 1000000u) / hz;
+     }
+     void wait() const { IOSleep(2); }
++    void waitOne() const { IOSleep(1); }
+ };
++bool deferPeriodicLog() {
++    DrainClock clock{19200000};
++    return gSleepIo.drain.deferPeriodic(clock);
++}
+ } // namespace
+ 
++static void gaokun_pause_dispatch() {
++    DrainClock clock{19200000};
++    gSleepIo.drain.beforeDispatch(clock);
++}
++
++extern "C" void gaokun_pause_check(void);
++extern "C" void gaokun_pause_check(void) {
++    DrainClock clock = {};
++    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(clock.hz));
++    (void)gSleepIo.drain.pauseProbe(clock);
++}
++
++extern "C" int gaokun_pause_read(char *, size_t);
++extern "C" int gaokun_pause_read(char *text, size_t cap) {
++    using D = GaokunSleepDrain;
++    const auto &d = gSleepIo.drain;
++    const int n = snprintf(text, cap,
++        "v=1 armed=%u held=%u interrupted=%u timeout=%u failed=%u busy=%u offline=%u "
++        "delayed=%u resumed=%u deferred=%u",
++        unsigned(d.armed()), d.pauseTotal(D::Quiet), d.pauseTotal(D::Interrupted),
++        d.pauseTotal(D::Timeout), d.pauseTotal(D::Failed), d.pauseTotal(D::Busy),
++        d.pauseTotal(D::Offline), d.delayed(), d.resumed(), d.deferred());
++    return n > 0 && size_t(n) < cap ? n+1 : 0;
++}
++
+ extern "C" void gaokun_drain_check(void);
+ extern "C" void gaokun_drain_check(void) {
+     DrainClock clock = {};
+diff --git a/board/gaokun3/native/GaokunNvmeBlock.h b/board/gaokun3/native/GaokunNvmeBlock.h
+index 0cb62da..6c297f3 100644
+--- a/board/gaokun3/native/GaokunNvmeBlock.h
++++ b/board/gaokun3/native/GaokunNvmeBlock.h
+@@ -10,6 +10,7 @@
+ #if GK3_MAIN
+ #include "GaokunSleepIo.h"
+ static GaokunSleepIo gSleepIo = {};
++static void gaokun_pause_dispatch();
+ #endif
+ 
+ class GaokunNvmeBlock : public IOBlockStorageDevice {
+@@ -160,12 +161,15 @@ public:
+             }
+ #if GK3_MAIN
+             const unsigned sleepOp = req->op == Op::Read ? 1u : req->op == Op::Write ? 2u : 3u;
+-            gSleepIo.begin(sleepOp);
+ #endif
+             head = req->next;
+             if (!head) tail = nullptr;
+             IOLockUnlock(lock);
+ 
++#if GK3_MAIN
++            if (gSleepIo.drain.armed()) gaokun_pause_dispatch();
++            gSleepIo.begin(sleepOp);
++#endif
+             if (req->op == Op::Flush) {
+                 if (!failure) failure = q.flush();
+                 IOLockLock(lock);
+diff --git a/board/gaokun3/native/GaokunSleepDrain.h b/board/gaokun3/native/GaokunSleepDrain.h
+index bb24ce7..d13e67c 100644
+--- a/board/gaokun3/native/GaokunSleepDrain.h
++++ b/board/gaokun3/native/GaokunSleepDrain.h
+@@ -4,13 +4,15 @@
+ 
+ // A revocable software reservation, NOT a DMA or power-off fence. One word
+ // orders both producers against the observer. An arrival invalidates even a
+-// nearly finished probe before it publishes work. Neither producer waits.
+-// A single logger is serialized by recording. The low 28 bits count block
++// nearly finished probe before it publishes work. Enqueue never waits.
++// A single logger is serialized by recording. The low 27 bits count block
+ // requests, including those waiting for their completion callback to return.
+ class GaokunSleepDrain {
+     static constexpr uint32_t owner = 1u << 31, valid = 1u << 30;
+     static constexpr uint32_t fault = 1u << 29, journal = 1u << 28;
+-    static constexpr uint32_t count = journal - 1;
++    static constexpr uint32_t pauseBit = 1u << 27, count = pauseBit - 1;
++    uint64_t resumeUs;
++    uint32_t pauseTotals[6], delayedBlocks, deferredTicks, resumedBlocks;
+     uint32_t state;
+     uint32_t totals[6];
+ 
+@@ -20,7 +22,8 @@ class GaokunSleepDrain {
+             // A saturation or double acquisition invalidates this boot's
+             // diagnostics permanently. Continue the original I/O path.
+             uint32_t next = old & ~valid;
+-            if (log) next |= (old & journal) ? fault : journal;
++            // Panic, shutdown and non-periodic logs revoke the hold before I/O.
++            if (log) next = (next & ~pauseBit) | ((old & journal) ? fault : journal);
+             else if ((old & count) == count) next |= fault;
+             else ++next;
+             if (__atomic_compare_exchange_n(&state, &old, next, false,
+@@ -47,6 +50,78 @@ public:
+     bool failed() const { return load() & fault; }
+     unsigned total(Result r) const { return __atomic_load_n(&totals[r], __ATOMIC_RELAXED); }
+ 
++    bool armed() const { return (load() & pauseBit) != 0; }
++    unsigned pauseTotal(Result r) const { return __atomic_load_n(&pauseTotals[r], __ATOMIC_RELAXED); }
++    unsigned delayed() const { return __atomic_load_n(&delayedBlocks, __ATOMIC_RELAXED); }
++    unsigned deferred() const { return __atomic_load_n(&deferredTicks, __ATOMIC_RELAXED); }
++    unsigned resumed() const { return __atomic_load_n(&resumedBlocks, __ATOMIC_RELAXED); }
++
++    // Only periodic console/HUD sampling may be deferred. Stream bytes
++    // stay pending. All other writers retain the original nonblocking path.
++    template<class Clock> bool deferPeriodic(Clock &clock) {
++        if (!armed() || clock.us() >= __atomic_load_n(&resumeUs, __ATOMIC_ACQUIRE)) return false;
++        __atomic_fetch_add(&deferredTicks, 1u, __ATOMIC_RELAXED);
++        return true;
++    }
++
++    // Single consumer after dequeue, with no device lock held. This request
++    // is already counted, so no later hold can start until it completes.
++    // Do not wait for the observer to run, even if the clock stalls.
++    template<class Clock> void beforeDispatch(Clock &clock) {
++        if (!armed()) return;
++        const uint64_t deadline = __atomic_load_n(&resumeUs, __ATOMIC_ACQUIRE);
++        if (clock.us() >= deadline) return;
++        __atomic_fetch_add(&delayedBlocks, 1u, __ATOMIC_RELAXED);
++        for (unsigned i=0; i<2 && armed() && clock.us()<deadline; ++i)
++            clock.waitOne();
++        if (clock.us() < deadline)
++            __atomic_fetch_and(&state, ~pauseBit, __ATOMIC_RELEASE);
++        __atomic_fetch_add(&resumedBlocks, 1u, __ATOMIC_RELAXED);
++    }
++
++    // Claim only an empty block queue and inactive journal. New requests
++    // can queue normally. The first worker delays dispatch until the fixed
++    // deadline. This does not flush a cache, disable DMA or power down.
++    template<class Clock> Result pauseProbe(Clock &clock) {
++        auto report = [this](Result result) {
++            __atomic_fetch_add(&pauseTotals[result], 1u, __ATOMIC_RELAXED);
++            return result;
++        };
++        uint32_t old = load();
++        if (old & owner) return report(Busy);
++        if (old & fault) return report(Failed);
++        if (!clock.ready()) return report(Offline);
++        if (!__atomic_compare_exchange_n(&state, &old, old | owner, false,
++                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++            return report(Busy);
++        const uint64_t start = clock.us();
++        Result result = Timeout;
++        for (unsigned n=0; n<20; ++n) {
++            if (failed()) { result = Failed; break; }
++            if (!clock.ready()) { result = Offline; break; }
++            const uint64_t now = clock.us();
++            if (now-start >= 18000) break;
++            __atomic_store_n(&resumeUs, now+2000, __ATOMIC_RELEASE);
++            uint32_t expected = owner;
++            if (__atomic_compare_exchange_n(&state, &expected, owner | pauseBit, false,
++                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++                // A preemption before publication must not count as a hold.
++                const uint64_t published = clock.us();
++                if (published-now > 500) break;
++                clock.wait();
++                const uint64_t end = clock.us();
++                if (end-start > 20000 || end-now < 2000) break;
++                result = clock.ready() ? Quiet : Offline;
++                break;
++            }
++            clock.waitOne();
++        }
++        const uint32_t last = __atomic_fetch_and(&state, ~(owner | pauseBit), __ATOMIC_ACQ_REL);
++        if (last & fault) result = Failed;
++        else if (result == Quiet && !(last & pauseBit)) result = Interrupted;
++        return report(result);
++    }
++
+     // Thread context only. The caller holds no storage or logging locks.
+     // Wait up to 20 ms for outstanding work and require >=1 ms of quiet.
+     // Deadline bounds the accepted result, even if the caller is preempted.
+diff --git a/tests/gaokun_sleep_drain_host.cpp b/tests/gaokun_sleep_drain_host.cpp
+index c0ab85d..1702290 100644
+--- a/tests/gaokun_sleep_drain_host.cpp
++++ b/tests/gaokun_sleep_drain_host.cpp
+@@ -27,7 +27,90 @@ template<class Callback> static D::Result run(D &gate, Callback callback) {
+     return result;
+ }
+ 
++struct PauseClock {
++    D &gate;
++    enum Scenario { Normal, Enqueue, Stalled, Preempt, Urgent, Disconnect, OldWork, Error, Late } scenario;
++    uint64_t now = 100000;
++    unsigned waits = 0;
++    bool online = true;
++    uint64_t us() const { return now; }
++    bool ready() const { return online; }
++    void waitOne() {
++        ++waits;
++        if (scenario == OldWork && waits == 1) gate.complete(true);
++        if (scenario == OldWork && waits == 2) gate.endLog(true);
++        if (scenario == Error && waits == 1) gate.complete(false);
++        if (scenario != Stalled) now += 1000;
++    }
++    void wait() {
++        assert(gate.armed());
++        assert(!gate.blocks() && !gate.logging());
++        assert(gate.pauseProbe(*this) == D::Busy);
++        assert(gate.probe(*this) == D::Busy);
++        if (scenario == Urgent) {
++            gate.startLog();
++            assert(!gate.armed() && gate.logging());
++            gate.endLog(true);
++        } else if (scenario == Enqueue || scenario == Stalled || scenario == Preempt) {
++            assert(gate.deferPeriodic(*this));
++            gate.acceptBlock();
++            gate.acceptBlock();
++            gate.beforeDispatch(*this);
++            assert(waits == 2);
++            assert(!gate.armed() || !gate.deferPeriodic(*this));
++            gate.complete(true);
++            gate.beforeDispatch(*this);
++            assert(waits == 2);
++            gate.complete(true);
++        }
++        if (scenario == Preempt) now += 30000;
++        if (scenario == Late) {
++            now += 2100;
++            gate.acceptBlock();
++            gate.beforeDispatch(*this);
++            assert(!waits);
++            gate.complete(true);
++        }
++        if (scenario == Disconnect) online = false;
++        now += 2000;
++    }
++};
++static void pauseTests() {
++    for (auto scenario : {PauseClock::Normal, PauseClock::Enqueue, PauseClock::Stalled,
++            PauseClock::Preempt, PauseClock::Urgent, PauseClock::Disconnect, PauseClock::OldWork,
++            PauseClock::Error, PauseClock::Late}) {
++        D d = {};
++        PauseClock c{d,scenario};
++        if (scenario == PauseClock::OldWork) { d.acceptBlock(); d.startLog(); }
++        if (scenario == PauseClock::Error) d.acceptBlock();
++        const auto result=d.pauseProbe(c);
++        assert(!d.running() && !d.armed() && !d.logging() && !d.blocks());
++        assert(d.delayed() == d.resumed());
++        assert(d.pauseTotal(result) == 1);
++        if (scenario == PauseClock::Error) assert(result==D::Failed && d.failed());
++        else if (scenario == PauseClock::Preempt) assert(result==D::Timeout && d.resumed()==1);
++        else if (scenario == PauseClock::Disconnect) assert(result==D::Offline);
++        else if (scenario == PauseClock::Urgent || scenario == PauseClock::Stalled)
++            assert(result==D::Interrupted);
++        else assert(result==D::Quiet);
++        if (scenario == PauseClock::Enqueue) assert(d.resumed()==1 && d.deferred()==1);
++        if (scenario == PauseClock::OldWork) assert(c.waits==2);
++        if (!d.failed()) {
++            PauseClock retry{d,PauseClock::Normal};
++            assert(d.pauseProbe(retry)==D::Quiet);
++        }
++    }
++    D d = {};
++    d.acceptBlock();
++    PauseClock c{d,PauseClock::Stalled};
++    assert(d.pauseProbe(c) == D::Timeout && c.waits == 20);
++    assert(!d.armed() && !d.running() && d.blocks() == 1);
++    d.complete(true);
++    puts("PASS bounded pause, FIFO dispatch, journal priority, stalled clock and recovery");
++}
++
+ int main() {
++    pauseTests();
+     GaokunSleepIo io = {};
+     auto &gate = io.drain;
+     const auto noop = [](auto &) {};
