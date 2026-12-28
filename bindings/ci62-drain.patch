@@ -113,7 +113,7 @@ index 0a43632..6b70f97 100644
  }
 diff --git a/board/gaokun3/native/GaokunSleepDrain.h b/board/gaokun3/native/GaokunSleepDrain.h
 new file mode 100644
-index 0000000..b43cbe5
+index 0000000..bb24ce7
 --- /dev/null
 +++ b/board/gaokun3/native/GaokunSleepDrain.h
 @@ -0,0 +1,91 @@
@@ -150,7 +150,7 @@ index 0000000..b43cbe5
 +
 +public:
 +    enum Result : unsigned { Quiet, Interrupted, Timeout, Failed, Busy, Offline };
-+    void enqueue() { enter(false); }
++    void acceptBlock() { enter(false); }
 +    void complete(bool ok) {
 +        if (!ok) __atomic_fetch_or(&state, fault, __ATOMIC_RELEASE);
 +        __atomic_fetch_sub(&state, 1u, __ATOMIC_RELEASE);
@@ -209,7 +209,7 @@ index 0000000..b43cbe5
 +    }
 +};
 diff --git a/board/gaokun3/native/GaokunSleepIo.h b/board/gaokun3/native/GaokunSleepIo.h
-index f19cbf6..5221b86 100644
+index f19cbf6..a2228a2 100644
 --- a/board/gaokun3/native/GaokunSleepIo.h
 +++ b/board/gaokun3/native/GaokunSleepIo.h
 @@ -1,13 +1,18 @@
@@ -226,7 +226,7 @@ index f19cbf6..5221b86 100644
 -    void accept() { __atomic_fetch_add(&outstanding, 1u, __ATOMIC_RELAXED); }
 +    GaokunSleepDrain drain;
 +    void accept() {
-+        drain.enqueue();
++        drain.acceptBlock();
 +        __atomic_fetch_add(&outstanding, 1u, __ATOMIC_RELAXED);
 +    }
      void begin(unsigned op) {
@@ -255,12 +255,15 @@ index 40a6632..ba3e8dc 100644
          compiler = ["clang", "-std=c11"] if c else ["clang++", "-std=c++17"]
 diff --git a/tests/gaokun_sleep_drain_host.cpp b/tests/gaokun_sleep_drain_host.cpp
 new file mode 100644
-index 0000000..1955ed7
+index 0000000..c0ab85d
 --- /dev/null
 +++ b/tests/gaokun_sleep_drain_host.cpp
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,105 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
++// osfmk/kern/queue.h is already in scope when the board driver is built.
++#define enqueue(queue, elt) enqueue_tail(queue, elt)
 +#include "GaokunSleepIo.h"
++#undef enqueue
 +#include <atomic>
 +#include <cassert>
 +#include <cstdio>
@@ -329,12 +332,12 @@ index 0000000..1955ed7
 +    assert(gate.total(D::Timeout) == 4 && gate.total(D::Quiet) == 4);
 +    for (bool log : {false, true}) {
 +        D bad = {};
-+        if (log) bad.startLog(); else bad.enqueue();
++        if (log) bad.startLog(); else bad.acceptBlock();
 +        assert(run(bad, [&](auto &) {
 +            if (log) bad.endLog(false); else bad.complete(false);
 +        }) == D::Failed);
 +        assert(bad.failed() && run(bad, noop) == D::Failed);
-+        bad.enqueue(); bad.complete(true);
++        bad.acceptBlock(); bad.complete(true);
 +        assert(!bad.blocks() && !bad.logging());
 +    }
 +

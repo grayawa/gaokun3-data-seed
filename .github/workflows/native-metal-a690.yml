@@ -77,7 +77,7 @@ jobs:
           echo "sleep_tree=$sleep_tree" >> ../sources.txt
           git apply --index ../bindings/ci62-drain.patch
           drain_tree=$(git write-tree)
-          test "$drain_tree" = 47d2d9585d530be299c220e0add348bf61d3f97d
+          test "$drain_tree" = 1479ce5d4307735090284a80995702519eec6510
           echo "drain_tree=$drain_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
@@ -233,7 +233,7 @@ jobs:
           du -sh .build/* || true
           find .build -name 'kernel*.macho' -o -name 'kernel.json' -o -name '*.gpuaddon' | head -40
           for log in .build/gaokun3/gaokun3/*/*/logs/*.log; do
-            if test -f "$log"; then echo "$log"; grep -E 'error:|undefined symbols|Undefined symbols|Error:' "$log" | cut -c1-330 | tail -24 || true; tail -18 "$log" | cut -c1-280; fi
+            if test -f "$log"; then echo "$log"; grep -E 'error:|undefined symbols|Undefined symbols|Error:' "$log" | cut -c1-330 | sed -n "1,16p;17,23p" || true; tail -18 "$log" | cut -c1-280; fi
           done
       - uses: actions/upload-artifact@v4
         if: failure()
