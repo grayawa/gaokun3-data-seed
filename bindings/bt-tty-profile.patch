@@ -1,0 +1,19 @@
+diff --git a/tools/_lib/device.py b/tools/_lib/device.py
+index 1bd0971..3a0f8e9 100644
+--- a/tools/_lib/device.py
++++ b/tools/_lib/device.py
+@@ -352,8 +352,13 @@ def build(kind="stable", *, iris_vt=False, system_keychain=False):
+     os.environ["GK3_BUILD_KIND"] = kind
+     # Construct the clean board before forwarding explicit feature switches.
+     os.environ.pop("GK3_IRIS_VT", None)
++    bt_tty = os.environ.pop("GK3_BT_TTY", None)
+     os.umask(0o077)
+-    configure()
++    try:
++        configure()
++    finally:
++        if bt_tty is not None:
++            os.environ["GK3_BT_TTY"] = bt_tty
+     if system_keychain:
+         os.environ["GK3_SYSTEM_KEYCHAIN"] = "1"
+     if iris_vt:

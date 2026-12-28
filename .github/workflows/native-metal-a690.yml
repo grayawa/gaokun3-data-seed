@@ -46,7 +46,10 @@ jobs:
           git -c user.name=CI -c user.email=ci@example.invalid merge --no-commit --no-ff "$aks"
           tree=$(git write-tree)
           test "$tree" = a08646901d8b4c8c4851002b7f1e362fb16ee3f9
-          printf '%s\n' "workflow=$GITHUB_SHA" "base=$base" "bt=$bt" "aks=$aks" "tree=$tree" > ../sources.txt
+          git apply --index ../bindings/bt-tty-profile.patch
+          patched=$(git write-tree)
+          test "$patched" = 426812cd1107e76bcadb47ed22b7f4fe916d60d5
+          printf '%s\n' "workflow=$GITHUB_SHA" "base=$base" "bt=$bt" "aks=$aks" "tree=$tree" "patched=$patched" > ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"
           mkdir -p .build/26C62
