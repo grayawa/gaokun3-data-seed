@@ -1,0 +1,169 @@
+diff --git a/board/gaokun3/native/GaokunWake.inc b/board/gaokun3/native/GaokunWake.inc
+index 21d972e..dc7a9d7 100644
+--- a/board/gaokun3/native/GaokunWake.inc
++++ b/board/gaokun3/native/GaokunWake.inc
+@@ -3,7 +3,65 @@
+ // No acknowledgement or interrupt mask writes.
+ static int gWakeOwner = -1;
+ static uint32_t gWakeSamples[3], gWakeDown, gWakeUp, gWakeErrors;
++// Linux spmi-pmic-arb.c, v5: the highest matching IRQ-owner APID wins.
++// Keep write and IRQ ownership separate even when there is only one match.
++struct PonRoute {
++    unsigned matches = 0, flagged = 0, local = 0;
++    int channel = -1, receiver = -1, ee = -1;
++    int access = -1, pending = -1;
++
++    void observe(unsigned i, uint32_t entry, uint32_t owner) {
++        if (!entry || ((entry >> 8) & 0xfffu) != kPonPpid) return;
++        ++matches;
++        if ((owner & 7u) == 0) {
++            channel = int(i);
++            ++local;
++        }
++        if (entry & (1u << 24)) {
++            ++flagged;
++            receiver = int(i);
++            ee = int(owner & 7u);
++        }
++    }
++    bool canInspect(int apid, int writer) const {
++        return writer == 0 && apid >= 0 && apid < 512 && apid == channel &&
++               local == 1 && flagged == 1 && receiver == apid && ee == 0;
++    }
++};
++
++static PonRoute gPonRoute;
++static void inspectPonRoute() {
++    using namespace gaokun_spmi;
++    if (g_ponApid < 0 || !lockEnter()) return;
++    PonRoute r;
++    if (g_arb.ok && g_arb.apids <= 512 && g_arb.version >= kVerV5Min &&
++        g_arb.version < kVerV7Min) {
++        for (unsigned i = 0; i < g_arb.apids; ++i) {
++            const uint32_t v = g_arb.core[kApidMapV5/4 + i];
++            if (((v >> 8) & 0xfffu) == kPonPpid)
++                r.observe(i, v, g_arb.cnfg[kOwnerV5/4 + i]);
++        }
++    }
++    lockLeave();
++    // sc8280xp.dtsi: chnls at 0xc600000, 512 x 64 KiB. Never touch
++    // command or clear registers. Only sample this channel once at boot.
++    if (r.canInspect(g_ponApid, gWakeOwner)) {
++        const uint64_t base = 0x0c600000ULL + uint64_t(r.channel) * 0x10000ULL;
++        auto *map = mapMmio(base, 0x4000);
++        if (map) {
++            auto *regs = reinterpret_cast<volatile const uint32_t *>(map->getVirtualAddress());
++            if (regs) {
++                r.access = int(regs[0x100/4] & 1u);
++                r.pending = int(regs[0x104/4] & 0xffu);
++            }
++            map->release();
++        }
++    }
++    gPonRoute = r;
++}
++
+ static void recordWake(unsigned slot) {
++    if (slot == 0) inspectPonRoute();
+     uint32_t bits = 0;
+     // Linux spmi-pmic-arb: RT, edge type, high/low polarity, enable, latch.
+     constexpr uint8_t reg[] = {0x10, 0x11, 0x12, 0x13, 0x15, 0x18};
+@@ -28,10 +86,13 @@ static int wakeRead(char *s, size_t n) {
+     const uint32_t boot = __atomic_load_n(&gWakeSamples[0], __ATOMIC_ACQUIRE);
+     if (!boot) return 0;
+     const int len = snprintf(s,n,
+-        "v=1 apid=%d owner=%d down=%u up=%u errors=%u boot=%u press=%u release=%u gic=%u",
++        "v=2 apid=%d owner=%d down=%u up=%u errors=%u boot=%u press=%u release=%u gic=%u"
++        " matches=%u local=%u flags=%u rx=%d ee=%d access=%d pending=%d",
+         g_ponApid, gWakeOwner, __atomic_load_n(&gWakeDown, __ATOMIC_ACQUIRE),
+         __atomic_load_n(&gWakeUp, __ATOMIC_ACQUIRE), __atomic_load_n(&gWakeErrors, __ATOMIC_ACQUIRE),
+         boot, __atomic_load_n(&gWakeSamples[1], __ATOMIC_ACQUIRE),
+-        __atomic_load_n(&gWakeSamples[2], __ATOMIC_ACQUIRE), armcpu_gaokun_wake_lines());
++        __atomic_load_n(&gWakeSamples[2], __ATOMIC_ACQUIRE), armcpu_gaokun_wake_lines(),
++        gPonRoute.matches, gPonRoute.local, gPonRoute.flagged, gPonRoute.receiver,
++        gPonRoute.ee, gPonRoute.access, gPonRoute.pending);
+     return len > 0 && size_t(len) < n ? len+1 : 0;
+ }
+diff --git a/tests/gaokun_wake_host.cpp b/tests/gaokun_wake_host.cpp
+index 1a676b5..32130e4 100644
+--- a/tests/gaokun_wake_host.cpp
++++ b/tests/gaokun_wake_host.cpp
+@@ -8,7 +8,31 @@ static int g_ponApid = 11;
+ static unsigned calls;
+ static int failAt = -1;
+ static uint8_t input;
++constexpr unsigned kPonPpid = 0x13;
+ namespace gaokun_spmi {
++constexpr unsigned kApidMapV5=0x900, kOwnerV5=0x700;
++constexpr unsigned kVerV5Min=0x50000000, kVerV7Min=0x70000000;
++struct Arb {
++    bool ok = true;
++    unsigned apids=512, version=kVerV5Min;
++    uint32_t core[0x1100/4]={}, cnfg[0xf00/4]={};
++};
++static Arb g_arb;
++static unsigned maps, released;
++static bool missing, locked;
++static bool lockEnter() { assert(!locked); locked=true; return true; }
++static void lockLeave() { assert(locked); locked=false; }
++static uint32_t pic[0x108/4];
++struct Map {
++    uintptr_t getVirtualAddress() { return reinterpret_cast<uintptr_t>(pic); }
++    void release() { ++released; }
++};
++static Map *mapMmio(uint64_t base, uint64_t len) {
++    assert(!locked && base==0xc6b0000 && len==0x4000);
++    ++maps;
++    static Map m;
++    return missing ? nullptr : &m;
++}
+ static int readObs8(int apid, uint8_t reg, uint8_t *out) {
+     assert(apid==11);
+     const uint8_t allowed[] = {0x10,0x11,0x12,0x13,0x15,0x18};
+@@ -22,6 +46,37 @@ static int readObs8(int apid, uint8_t reg, uint8_t *out) {
+ static uint32_t armcpu_gaokun_wake_lines() { return 0xfff; }
+ #include "GaokunWake.inc"
+ int main() {
++    using namespace gaokun_spmi;
++    constexpr unsigned pon=kPonPpid<<8, irq=1u<<24;
++    gWakeOwner=0;
++    auto *entry=g_arb.core+kApidMapV5/4;
++    auto *owner=g_arb.cnfg+kOwnerV5/4;
++    entry[10]=irq|(pon+256);
++    entry[11]=pon;
++    inspectPonRoute();
++    assert(gPonRoute.matches==1 && gPonRoute.receiver==-1 && !maps);
++    entry[11]|=irq;
++    entry[511]=pon|irq;owner[511]=3;
++    inspectPonRoute();
++    assert(gPonRoute.flagged==2 && gPonRoute.receiver==511 && gPonRoute.ee==3 && !maps);
++    owner[511]=0;entry[511]=pon;
++    inspectPonRoute();
++    assert(gPonRoute.local==2 && !maps);
++    entry[511]=0;
++    g_arb.version=kVerV7Min;
++    inspectPonRoute();
++    assert(!maps && !gPonRoute.matches);
++    g_arb.version=kVerV5Min;
++    missing=true;
++    inspectPonRoute();
++    assert(maps==1 && !released && gPonRoute.access==-1 && gPonRoute.pending==-1);
++    missing=false;
++    pic[0x100/4]=0xfffffffeu;
++    pic[0x104/4]=0xffffff80u;
++    inspectPonRoute();
++    assert(maps==2 && released==1 && gPonRoute.access==0 && gPonRoute.pending==128);
++    assert(!gPonRoute.canInspect(-1,0) && !gPonRoute.canInspect(11,1));
++    assert(!gPonRoute.canInspect(12,0) && gPonRoute.canInspect(11,0));
+     char buf[256];
+     assert(!wakeRead(buf,sizeof(buf)));
+     gWakeOwner=0;
+@@ -36,6 +91,8 @@ int main() {
+     const int len=wakeRead(buf,sizeof(buf));
+     assert(len==int(strlen(buf)+1));
+     assert(strstr(buf,"down=1 up=1 errors=0"));
++    assert(strstr(buf,"matches=1 local=1 flags=1 rx=11 ee=0 access=0 pending=128"));
++    assert(maps==66 && released==65 && !locked);
+     assert(!wakeRead(buf,8));
+     for (failAt=0;failAt<6;++failAt) {
+         calls=0;recordWake(1);

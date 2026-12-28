@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI64 Gaokun3 26C62 awake power key diagnostics
+run-name: CI65 Gaokun3 26C62 SPMI IRQ ownership
 on: workflow_dispatch
 permissions:
   contents: read
@@ -87,6 +87,10 @@ jobs:
           wake_tree=$(git write-tree)
           test "$wake_tree" = 17937fa352f27366b0982fe064c90d69e56274bc
           echo "wake_tree=$wake_tree" >> ../sources.txt
+          git apply --index --whitespace=nowarn ../bindings/ci65-route.patch
+          route_tree=$(git write-tree)
+          test "$route_tree" = b15e1e908703a26db0af0d8094f4153a4b17c5a6
+          echo "route_tree=$route_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"
