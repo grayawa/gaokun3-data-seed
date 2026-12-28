@@ -41,6 +41,13 @@ def stage(out, cfg, layout, inputs):
     header.extend(["};", f"constexpr unsigned hashBytes={len(raw)-80}, prefix=80;", "constexpr uint8_t policyDigest[]=" + fields(hashlib.sha256(raw).digest()) + ";","}"])
     data = ("\n".join(header) + "\n").encode()
     require(hashlib.sha256(data).hexdigest() == "71ffde0b56526e8c9ac4f5caab9c95707678ecab8ef53b91256e3ead3bdc2014", "original header mismatch")
+    # Keep the original header check above. Match shared_apfs.build's two
+    # additional layout constants for rework using the verified geometry.
+    header[3:3] = [
+        f'constexpr const char *dataUuid = "{layout["data"]}";',
+        f"constexpr uint64_t storeSectors = {layout['bytes'] // 512}ULL;",
+    ]
+    data = ("\n".join(header) + "\n").encode()
     out.mkdir(parents=True, exist_ok=True)
     (out / "GaokunImages.h").write_bytes(data)
     (out / "System.vroot").write_bytes(raw)

@@ -203,7 +203,7 @@ jobs:
           du -sh .build/* || true
           find .build -name 'kernel*.macho' -o -name 'kernel.json' -o -name '*.gpuaddon' | head -40
           for log in .build/gaokun3/gaokun3/*/*/logs/*.log; do
-            if test -f "$log"; then echo "$log"; tail -18 "$log" | cut -c1-280; fi
+            if test -f "$log"; then echo "$log"; grep -E 'error:|undefined symbols|Undefined symbols|Error:' "$log" | cut -c1-330 | tail -24 || true; tail -18 "$log" | cut -c1-280; fi
           done
       - uses: actions/upload-artifact@v4
         if: failure()
