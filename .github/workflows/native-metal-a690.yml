@@ -187,6 +187,10 @@ jobs:
           dark_tree_ci89=$(git write-tree)
           test "$dark_tree_ci89" = d975e23b37955d9965a72b0a575521bff34f37c2
           echo "dark_tree_ci89=$dark_tree_ci89" >> ../sources.txt
+          git apply --index --whitespace=error ../bindings/ci90-timing.patch
+          pulse_tree_ci90=$(git write-tree)
+          test "$pulse_tree_ci90" = 397fc65228e9cb691618b99db0290031d0b1110c
+          echo "pulse_tree_ci90=$pulse_tree_ci90" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"

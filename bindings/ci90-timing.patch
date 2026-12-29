@@ -1,0 +1,388 @@
+diff --git a/board/gaokun3/display/GaokunDpuPacked.h b/board/gaokun3/display/GaokunDpuPacked.h
+index 48bdf8482e834d1872eec8a406aa0e7f78d4266d..9b2c3cd249818a0a0cc4e46e99fbc553d22c1ce9 100644
+--- a/board/gaokun3/display/GaokunDpuPacked.h
++++ b/board/gaokun3/display/GaokunDpuPacked.h
+@@ -188,6 +188,9 @@ public:
+         }
+         fail(11);return false;
+     }
++    bool bootForPulse() const {
++        return !owned && !blocked && !error && queued==2 && front==2 && matches(2);
++    }
+     bool readyForTiming() {
+         Scan s{};
+         // A blank during postScan can legitimately restore the boot format.
+diff --git a/board/gaokun3/display/GaokunDpuPulse.h b/board/gaokun3/display/GaokunDpuPulse.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e454b2169f6902fb981d8e0f8f5514257e4ab0b
+--- /dev/null
++++ b/board/gaokun3/display/GaokunDpuPulse.h
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include "GaokunDpuProbe.h"
++
++// Explicit one-shot diagnostic on a blank 60 Hz panel, not a PM callback.
++// Hold the nap, panel and presenter leases until timing has been restored.
++namespace GaokunDpuPulse {
++using namespace GaokunDpuProbe;
++enum Status : unsigned {
++    Idle, Busy, Ready, Nap, Panel, Map, Presenter, Fence, Surface, Mode,
++    Initial, Stalled, Changed,
++    Restored=20, StopUnconfirmed, RestartTimeout, LostSurface
++};
++constexpr uint32_t background=1u<<29; // CTL v1 DSPP, never replay
++constexpr auto enable=kIntf1Base+kIntfTimingEnOff;
++constexpr auto slave=kIntf2Base+kIntfTimingEnOff;
++
++template<class Bus>
++inline bool route(const Bus &b) {
++    return b.read(kCtlBase+kCtlIntfActiveOff)==6 &&
++           b.read(kCtlBase+kCtlDscActiveOff)==3 &&
++           b.read(kCtlBase+kCtlFetchPipeOff)==0x30000 &&
++           b.read(kIntf1Base+kIntfVsyncPerF0Off)==427U*5472 &&
++           b.read(kIntf2Base+kIntfVsyncPerF0Off)==427U*5472;
++}
++template<class Bus>
++inline bool state(const Bus &b,bool on,uint32_t flush) {
++    const auto l=b.read(kIntf1Base+kIntfStatusOff);
++    const auto r=b.read(kIntf2Base+kIntfStatusOff);
++    return l!=UINT32_MAX && r!=UINT32_MAX && (l&1)==unsigned(on) &&
++           (r&1)==unsigned(on) && b.read(enable)==unsigned(on) && !b.read(slave) &&
++           b.read(kCtlBase+kCtlFlushRegOff)==flush && route(b);
++}
++template<class Bus>
++inline bool frame(const Bus &b,uint32_t flush,uint32_t &value) {
++    if (!state(b,true,flush)) return false;
++    const auto l=b.read(kIntf1Base+kIntfFrameCntOff);
++    if (l==UINT32_MAX || l!=b.read(kIntf2Base+kIntfFrameCntOff) ||
++        l!=b.read(kIntf1Base+kIntfFrameCntOff) || !state(b,true,flush)) return false;
++    value=l;
++    return true;
++}
++template<class Bus>
++inline bool moving(Bus &b,uint32_t flush,unsigned steps) {
++    const auto start=b.us();
++    uint32_t first=0;
++    bool seen=false;
++    for(unsigned i=0;i<72 && b.us()-start<65000;++i) {
++        uint32_t f=0;
++        if(frame(b,flush,f)) {
++            if(!seen) { first=f; seen=true; }
++            else if(f-first>=steps && f-first<=4) return true;
++        } else seen=false;
++        b.waitMs();
++    }
++    return false;
++}
++template<class Bus,class Guard>
++Status run(Bus &b,Guard guard,bool pulse) {
++    const auto flush=b.read(kCtlBase+kCtlFlushRegOff);
++    if((flush & ~background) || !state(b,true,flush))return Initial;
++    if(!moving(b,flush,1))return Stalled;
++    if(!guard() || !state(b,true,flush))return Changed;
++    if(!pulse)return Ready;
++
++    // The master drives both links. EN may read zero before STATUS drops.
++    // Wait at least one 60 Hz frame even if the first read looks stopped.
++    b.master(false);
++    const auto start=b.us();
++    bool stopped=false, prior=false;
++    for(unsigned i=0;i<48;++i) {
++        b.waitMs();
++        const bool now=state(b,false,flush);
++        const auto elapsed=b.us()-start;
++        if(prior && now && elapsed>=20000) { stopped=true; break; }
++        if(elapsed>=42000)break;
++        prior=now;
++    }
++    // No early return after disabling. Never OR pending flags into CTL_FLUSH.
++    // On a rejected disable or unexpected routing, restore just master EN.
++    if(b.read(enable)==0 && b.read(slave)==0 && route(b) &&
++       b.read(kCtlBase+kCtlFlushRegOff)==flush)b.commitInterfaces();
++    else stopped=false;
++    b.master(true);
++    // Start a new epoch. Never use a frame from before disable as evidence.
++    if(!moving(b,flush,2))return RestartTimeout;
++    if(!guard())return LostSurface;
++    return stopped ? Restored : StopUnconfirmed;
++}
++}
+diff --git a/board/gaokun3/display/GaokunDpuUbwcRot.h b/board/gaokun3/display/GaokunDpuUbwcRot.h
+index b3d457d1894200c101b46cdaf1299c19ffac42be..da354690227ca4a75c76cf73b4e7d59c903d9f66 100644
+--- a/board/gaokun3/display/GaokunDpuUbwcRot.h
++++ b/board/gaokun3/display/GaokunDpuUbwcRot.h
+@@ -779,6 +779,9 @@ public:
+     bool active() const { return owned; }
+     bool held() const { return blocked; }
+     // Inspect only while the caller owns the presenter gate. Never drain here.
++    bool linearForPulse() const {
++        return !owned && !blocked && front==2U && queued==2U && lastError()==Error::None;
++    }
+     bool idleForProbe() const {
+         return owned && !blocked && front < slotCount && queued == 2U && lastError() == Error::None;
+     }
+diff --git a/board/gaokun3/native/GaokunBacklightSysctl.c b/board/gaokun3/native/GaokunBacklightSysctl.c
+index 7c89da2640290784deb18b0bea91e54c146d997f..660ba11e154ebf0a709ae0f293a9b2ffe68bc1ab 100644
+--- a/board/gaokun3/native/GaokunBacklightSysctl.c
++++ b/board/gaokun3/native/GaokunBacklightSysctl.c
+@@ -117,6 +117,19 @@ static int gaokun_rpmh_sysctl SYSCTL_HANDLER_ARGS {
+ SYSCTL_PROC(_kern, OID_AUTO, gaokun_rpmh, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_MASKED,
+             NULL, 0, gaokun_rpmh_sysctl, "A", "Awake SC8280XP RPMh sleep counts and ticks");
+ 
++extern int gaokun_pulse_request(int);
++static int gaokun_pulse_sysctl SYSCTL_HANDLER_ARGS {
++#pragma unused(oidp, arg1, arg2)
++    if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
++    int value=gaokun_pulse_request(0), changed=0;
++    int error=sysctl_io_number(req,value,sizeof value,&value,&changed);
++    if (error || !changed) return error;
++    if (value!=1 && value!=90) return EINVAL;
++    return gaokun_pulse_request(value)<0 ? EBUSY : 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, gaokun_pulse, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_MASKED,
++            NULL, 0, gaokun_pulse_sysctl, "I", "Dark display only: 1 preflight, 90 pause once and restart, 20 verified");
++
+ extern int gaokun_dark_read(char *, size_t);
+ static int gaokun_dark_sysctl SYSCTL_HANDLER_ARGS {
+ #pragma unused(oidp, arg1, arg2)
+diff --git a/board/gaokun3/native/GaokunNvme.cpp b/board/gaokun3/native/GaokunNvme.cpp
+index e65230bad6e70d6eb5adb9f81fce19107a891c47..342d771c98595811f66a3b1a51e6560c067be414 100644
+--- a/board/gaokun3/native/GaokunNvme.cpp
++++ b/board/gaokun3/native/GaokunNvme.cpp
+@@ -1467,6 +1467,29 @@ extern "C" int gaokun_dark_read(char *text,size_t cap) {
+     return n;
+ }
+ 
++extern "C" unsigned gaokun_pulse_display(bool);
++extern "C" int gaokun_pulse_request(int);
++extern "C" int gaokun_pulse_request(int value) {
++    static unsigned status;
++    unsigned old=__atomic_load_n(&status,__ATOMIC_ACQUIRE);
++    if(!value)return int(old);
++    // Results >=20 are terminal for this boot, including recovery failures.
++    if((value!=1 && value!=90) || old==1 || old>=20 || (value==90 && old!=2) ||
++       !__atomic_compare_exchange_n(&status,&old,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
++        return -1;
++    unsigned result=3;
++    thread_t empty=THREAD_NULL;
++    if(gaokun_nap_native() && __atomic_compare_exchange_n(&napOwner,&empty,current_thread(),false,
++                                                          __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
++        const auto phase=gNap.phase(0);
++        if(phase==GaokunNap::Idle || phase==GaokunNap::Returned)
++            result=gaokun_pulse_display(value==90);
++        __atomic_store_n(&napOwner,THREAD_NULL,__ATOMIC_RELEASE);
++    }
++    __atomic_store_n(&status,result,__ATOMIC_RELEASE);
++    return int(result);
++}
++
+ #include "GaokunRpmhRead.inc"
+ 
+ static bool napPonStep(int mode,int expected) {
+diff --git a/board/gaokun3/native/GaokunSession.cpp b/board/gaokun3/native/GaokunSession.cpp
+index 8a622fe0ecfdb0ae1bfff047baa68dac857328b1..68743f8516a2389b5bd0db2bc1ee4eb5e866b6be 100644
+--- a/board/gaokun3/native/GaokunSession.cpp
++++ b/board/gaokun3/native/GaokunSession.cpp
+@@ -16,6 +16,7 @@
+ #include <mach/mach_time.h>
+ #include "GaokunWifiBoot.h"
+ #include "../display/GaokunDpuProbe.h"
++#include "../display/GaokunDpuPulse.h"
+ #include "../display/GaokunDpuIdle.h"
+ #include "../display/GaokunDpuRefresh.h"
+ #include "../display/GaokunDsiProbe.h"
+@@ -1064,6 +1065,50 @@ void run(void *,wait_result_t) {
+ }
+ }
+ #if GK3_MAIN
++extern "C" unsigned gaokun_pulse_present(unsigned (*)(void *,bool (*)(void)),void *);
++extern "C" unsigned gaokun_pulse_display(bool);
++extern "C" unsigned gaokun_pulse_display(bool pulse) {
++    using namespace GaokunDpuPulse;
++    if(!gaokun_desktop_live())return Panel;
++    auto *root=IOService::getPMRootDomain();
++    auto *obj=root ? root->copyProperty("System Capabilities") : nullptr;
++    auto *num=OSDynamicCast(OSNumber,obj);
++    const bool awake=num && num->unsigned32BitValue()==15;
++    OSSafeReleaseNULL(obj);
++    if(!awake)return Panel;
++    struct PulseBus : DpuRwBus {
++        bool execute=false;
++        uint64_t us() const {
++            uint64_t ns=0;
++            absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
++            return ns/1000;
++        }
++        void waitMs() const { IOSleep(1); }
++        void master(bool on) {
++            regs[GaokunDpuPulse::enable/4]=unsigned(on);
++            __asm__ volatile("dsb sy" ::: "memory");
++        }
++        void commitInterfaces() {
++            write(kCtlBase+GaokunDpuRefresh::kCtlIntfFlushOff,6);
++            write(kCtlBase+GaokunDpuRefresh::kCtlFlushOff,GaokunDpuRefresh::kCtlFlushIntfBit);
++            __asm__ volatile("dsb sy" ::: "memory");
++        }
++    } bus;
++    bus.execute=pulse;
++    if(!bus.map(kDpu0Base,kDpu0Len) ||
++       (bus.window->getMapOptions() & kIOMapCacheMask)!=kIOMapInhibitCache ||
++       (bus.window->getMapOptions() & kIOMapReadOnly))return Map;
++    if(!gaokun_dark_panel(true))return Panel;
++    const auto result=gaokun_pulse_present([](void *ptr,bool (*held)(void))->unsigned {
++        auto &b=*static_cast<PulseBus *>(ptr);
++        auto eligible=[&]() { return !gRuntimeRate.pending() && held(); };
++        if(!eligible())return Mode;
++        return GaokunDpuPulse::run(b,eligible,b.execute);
++    },&bus);
++    gaokun_dark_panel(false);
++    return result;
++}
++
+ // Lease CTL0 via gaokun_scan_gate ONLY across VBlank timing register writes (<20 ms),
+ // never across the 50 ms frame counter window or Himax postScan reprobe.
+ static bool applyRuntimeRate(bool loss,bool (*postScan)(void *),void *context) {
+diff --git a/gpu/native/GaokunLivePresent.inc b/gpu/native/GaokunLivePresent.inc
+index 2802b10c1b3a38bd20b0ff75b6b24209076beeda..c3e2c6fffe9d2d3955f9870a10cfbe9eae168e1c 100644
+--- a/gpu/native/GaokunLivePresent.inc
++++ b/gpu/native/GaokunLivePresent.inc
+@@ -970,6 +970,36 @@ extern "C" int gaokun_live_present(volatile void *dst,uint64_t length,uint64_t s
+ 
+ #if GK3_MAIN || defined(GK3_PACKED_TEST)
+ #if GK3_MAIN
++// Only a verified return to the original linear boot buffer is eligible.
++// Never settle a pending flip as a side effect of a diagnostic.
++extern "C" unsigned gaokun_pulse_present(unsigned (*)(void *,bool (*)(void)),void *);
++static bool gaokun_pulse_linear() {
++    auto *n=__atomic_load_n(&published,__ATOMIC_ACQUIRE)?livePanel:nullptr;
++    return n && !n->get(n->stopping) && !n->get(n->stop) &&
++        !n->scanFence.active() && !gkcache::rotationPending() &&
++        n->ubwcScan.linearForPulse() && n->scan.bootForPulse();
++}
++extern "C" unsigned gaokun_pulse_present(unsigned (*run)(void *,bool (*)(void)),void *arg) {
++    auto *n=__atomic_load_n(&published,__ATOMIC_ACQUIRE)?livePanel:nullptr;
++    if(!n || !n->asyncFlip || !n->bus.mayWait() || n->get(n->stopping) ||
++       __atomic_exchange_n(&n->held,1u,__ATOMIC_ACQUIRE))return 6;
++    unsigned status=7;
++    __atomic_store_n(&n->timingGate,1u,__ATOMIC_RELEASE);
++    if(!n->scanFence.active() && !gkcache::rotationPending() && !n->get(n->stop)) {
++        status=8;
++        if(n->bus.open() && gaokun_pulse_linear()) {
++            status=run(arg,gaokun_pulse_linear);
++            if(status>=20) {
++                n->scan.intervals.cut();
++                n->ubwcScan.intervals.cut();
++            }
++        }
++    }
++    __atomic_store_n(&n->timingGate,0u,__ATOMIC_RELAXED);
++    __atomic_store_n(&n->held,0u,__ATOMIC_RELEASE);
++    return status;
++}
++
+ // Rehearse ownership on a blank display. Do not call readyForTiming() here:
+ // it may drain a pending flip and latch an error on timeout.
+ // 0: panel denied, 1: no async owner, 2: busy. Successful reservation
+diff --git a/tests/check_rework.py b/tests/check_rework.py
+index ca1a6c2d8fe250b6a657f365e8f447026dc9eeea..45401b8cb6537edc17b987688772a52defffc137 100644
+--- a/tests/check_rework.py
++++ b/tests/check_rework.py
+@@ -75,7 +75,7 @@ def hosts(work):
+     print("PASS gaokun_touch_latency_host", flush=True)
+     bluetooth(work)
+     for name in ("gaokun_isa_emu_host", "gaokun_trackpad_host", "gaokun_cover_drain_host", "gaokun_cover_wake_host", "gaokun_usb_store_host", "gaokun_usb_media_host",
+-                 "dcvs_host", "gaokun_dcvs_host", "gaokun_scan_snapshot_host", "gaokun_dark_host", "gaokun_scan_fence_host", "gaokun_wifi_msi_host",
++                 "dcvs_host", "gaokun_dcvs_host", "gaokun_scan_snapshot_host", "gaokun_dark_host", "gaokun_pulse_host", "gaokun_scan_fence_host", "gaokun_wifi_msi_host",
+                  "gaokun_wc_frame_host", "gaokun_vm_fastpath_host", "gaokun_sleep_io_host", "gaokun_sleep_drain_host", "gaokun_nap_host", "gaokun_rpmh_host", "gaokun_wake_host", "gaokun_pon_host", "gaokun_nvme_probe_host", "slbounce_host"):
+         c = name == "slbounce_host"
+         source = ROOT / "tests" / (name + (".c" if c else ".cpp"))
+diff --git a/tests/gaokun_pulse_host.cpp b/tests/gaokun_pulse_host.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..11d4b80360e19bac1456736937922338dfca6859
+--- /dev/null
++++ b/tests/gaokun_pulse_host.cpp
+@@ -0,0 +1,83 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "../board/gaokun3/display/GaokunDpuPulse.h"
++#include <cassert>
++using namespace GaokunDpuPulse;
++
++struct Model {
++    unsigned en=1,active=3,flush=background,now=0,phase=0,events=0;
++    unsigned elapsed=0,frames=10,drop=0,late=16;
++    bool stall=false,split=false,routeLost=false,ignore=false;
++    unsigned us() const {return now*1000;}
++    void waitMs() {
++        ++now;
++        ++elapsed;
++        if(phase==1 && !ignore && elapsed>=late)active=0;
++        if(phase==2 && elapsed>=4)active=3;
++        if(phase==2 && split)active=1;
++        if(active==3 && now%16==0 && !stall)++frames;
++    }
++    void master(bool on) {
++        assert(on ? phase==1 : !phase);
++        if(on) {
++            assert(elapsed>=20 && elapsed<=42);
++            frames=0;
++        }
++        phase=on?2:1;
++        events=events*10+(on?3:1);
++        elapsed=0;
++        if(!ignore)en=unsigned(on);
++    }
++    void commitInterfaces() {
++        assert(phase==1 && !en && !routeLost);
++        events=events*10+2;
++    }
++    unsigned read(unsigned off) const {
++        if(drop==off+1)return UINT32_MAX;
++        switch(off) {
++        case enable:return en;
++        case slave:return 0;
++        case kIntf1Base+kIntfStatusOff:return active&1;
++        case kIntf2Base+kIntfStatusOff:return active>>1;
++        case kIntf1Base+kIntfFrameCntOff:
++        case kIntf2Base+kIntfFrameCntOff:assert(active==3);return frames;
++        case kCtlBase+kCtlIntfActiveOff:return routeLost && phase?0:6;
++        case kCtlBase+kCtlDscActiveOff:return 3;
++        case kCtlBase+kCtlFetchPipeOff:return 0x30000;
++        case kCtlBase+kCtlFlushRegOff:return flush;
++        case kIntf1Base+kIntfVsyncPerF0Off:
++        case kIntf2Base+kIntfVsyncPerF0Off:return 427U*5472;
++        default:assert(false);return 0;
++        }
++    }
++};
++int main() {
++    auto ok=[](){return true;};
++    for(unsigned i=0;i<32;++i) {
++        Model b;
++        b.flush=1u<<i;
++        if(i==29)continue;
++        assert(run(b,ok,true)==Initial && !b.events);
++    }
++    for(unsigned i=0;i<=42;++i) {
++        Model b;
++        b.late=i;
++        assert(run(b,ok,true)==(i<42?Restored:StopUnconfirmed));
++        assert(b.events==123 && b.en==1);
++    }
++    Model b;
++    assert(run(b,ok,false)==Ready && !b.events);
++    assert(run(b,[](){return false;},true)==Changed && !b.events);
++    b.stall=true;
++    assert(run(b,ok,true)==Stalled && !b.events);
++    b={}; b.ignore=true;
++    assert(run(b,ok,true)==StopUnconfirmed && b.events==13 && b.en);
++    b={}; b.split=true;
++    assert(run(b,ok,true)==RestartTimeout && b.events==123 && b.en);
++    b={}; b.routeLost=true;
++    assert(run(b,ok,true)==RestartTimeout && b.events==13 && b.en);
++    b={}; b.flush=0;
++    assert(run(b,[&](){return !b.phase;},true)==LostSurface && b.events==123 && b.en);
++    b={}; b.drop=enable+1;
++    assert(run(b,ok,true)==Initial && !b.events);
++    puts("PASS DPU pulse, no slave writes, bounded master restart, dual-frame recovery");
++}
