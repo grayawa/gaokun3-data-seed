@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI86 Gaokun3 26C62 CPU sleep order
+run-name: CI87 Gaokun3 26C62 RPMh counters
 on: workflow_dispatch
 permissions:
   contents: read
@@ -175,6 +175,10 @@ jobs:
           order_tree=$(git write-tree)
           test "$order_tree" = 1afa478b6bc4ccae6e76af240abc32fb4e4d117e
           echo "order_tree=$order_tree" >> ../sources.txt
+          git apply --index --whitespace=error ../bindings/ci87-rpmh.patch
+          rpmh_tree=$(git write-tree)
+          test "$rpmh_tree" = 3b6fd971c872fdc07ce970fdcbe8d0e859688c87
+          echo "rpmh_tree=$rpmh_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"

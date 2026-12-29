@@ -1,0 +1,294 @@
+diff --git a/board/gaokun3/native/GaokunBacklightSysctl.c b/board/gaokun3/native/GaokunBacklightSysctl.c
+index e7ced77589924d640ecc222238d9cce4c8d043c6..a4ec40bc2fa19fd8fa22195226b7ac2887a18d8c 100644
+--- a/board/gaokun3/native/GaokunBacklightSysctl.c
++++ b/board/gaokun3/native/GaokunBacklightSysctl.c
+@@ -104,6 +104,19 @@ static int gaokun_scan_sysctl SYSCTL_HANDLER_ARGS {
+ SYSCTL_PROC(_kern, OID_AUTO, gaokun_scan, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+             NULL, 0, gaokun_scan_sysctl, "A", "Awake dual DPU frame counters and virtual timer bounds");
+ 
++extern int gaokun_rpmh_read(char *, size_t);
++static int gaokun_rpmh_sysctl SYSCTL_HANDLER_ARGS {
++#pragma unused(oidp, arg1, arg2)
++    if (req->newptr || kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
++    char text[224];
++    if (!req->oldptr) return SYSCTL_OUT(req, NULL, sizeof(text));
++    const int n = gaokun_rpmh_read(text, sizeof(text));
++    return gaokun_snapshot_out(req, text, sizeof(text), n);
++}
++// Explicit reads only. Skip the hardware probe during sysctl enumeration.
++SYSCTL_PROC(_kern, OID_AUTO, gaokun_rpmh, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_MASKED,
++            NULL, 0, gaokun_rpmh_sysctl, "A", "Awake SC8280XP RPMh sleep counts and ticks");
++
+ extern int gaokun_sleep_read(char *, size_t);
+ static int gaokun_sleep_sysctl SYSCTL_HANDLER_ARGS {
+ #pragma unused(oidp, arg1, arg2)
+diff --git a/board/gaokun3/native/GaokunNvme.cpp b/board/gaokun3/native/GaokunNvme.cpp
+index 7cb099d337641eb6c2e23e640a1dffd006600d99..bf03cad1b028551497836d51e69feddd14f73c82 100644
+--- a/board/gaokun3/native/GaokunNvme.cpp
++++ b/board/gaokun3/native/GaokunNvme.cpp
+@@ -1453,6 +1453,8 @@ extern "C" int gaokun_scan_read(char *text,size_t cap) {
+     return n;
+ }
+ 
++#include "GaokunRpmhRead.inc"
++
+ static bool napPonStep(int mode,int expected) {
+     if (gaokun_pon_request(mode)) return false;
+     for (unsigned i=0;i<100;i++) {
+diff --git a/board/gaokun3/native/GaokunRpmhRead.inc b/board/gaokun3/native/GaokunRpmhRead.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..02a8a556dae2217032bc4ec81c9e79d7f4a992b8
+--- /dev/null
++++ b/board/gaokun3/native/GaokunRpmhRead.inc
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Read only the three sleep records. Never enter from an interrupt or PM callback.
++#include "GaokunRpmhStats.h"
++
++namespace {
++struct RpmhReadBus {
++    static constexpr uint64_t base = 0x0c3f0000;
++    static constexpr unsigned bytes = 0x400;
++    IOMemoryMap *window = nullptr;
++    ~RpmhReadBus() { if (window) window->release(); }
++
++    bool map() {
++        IODeviceMemory *mem = IODeviceMemory::withRange(base, bytes);
++        if (!mem) return false;
++        window = mem->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
++        mem->release();
++        return window && window->getVirtualAddress() &&
++               window->getPhysicalAddress() == base && window->getLength() == bytes &&
++               (window->getMapOptions() & (kIOMapCacheMask | kIOMapReadOnly)) ==
++                   (kIOMapInhibitCache | kIOMapReadOnly);
++    }
++
++    uint64_t counter() const {
++        uint64_t tick;
++        __asm__ volatile("dsb oshld\n\tisb\n\tmrs %0, cntvct_el0\n\tisb" : "=r"(tick) :: "memory");
++        return tick;
++    }
++
++    bool read32(unsigned offset, uint32_t &value) const {
++        using namespace GaokunRpmh;
++        static_assert(kBase + Modes * kStride <= bytes, "RPMh stats outside SRAM");
++        if (!window || offset < kBase || offset >= kBase + Modes * kStride || (offset & 3))
++            return false;
++        const auto *p = reinterpret_cast<const volatile uint32_t *>(window->getVirtualAddress());
++        value = p[offset / 4];
++        __asm__ volatile("dmb oshld" ::: "memory");
++        return true;
++    }
++};
++} // namespace
++
++extern "C" bool gaokun_desktop_live(void);
++extern "C" int gaokun_rpmh_read(char *, size_t);
++static __attribute__((noinline)) int rpmhSnapshot(char *text, size_t cap) {
++    using namespace GaokunRpmh;
++    uint64_t hz;
++    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
++    if (hz != 19200000 || !gaokun_desktop_live()) return 0;
++    RpmhReadBus bus;
++    Snapshot s{};
++    if (!bus.map()) return 0;
++    if (!sample(bus, s)) return 0;
++    const int n = snprintf(text, cap,
++        "v=1 hz=19200000 start=%llu end=%llu aosd=%u/%llu cxsd=%u/%llu ddr=%u/%llu",
++        (unsigned long long)s.begin, (unsigned long long)s.end,
++        s.mode[Aosd].count, (unsigned long long)s.mode[Aosd].ticks,
++        s.mode[Cxsd].count, (unsigned long long)s.mode[Cxsd].ticks,
++        s.mode[Ddr].count, (unsigned long long)s.mode[Ddr].ticks);
++    return n > 0 && size_t(n) < cap ? n + 1 : 0;
++}
++
++// Use the same admission slot as display sampling, sleep and cover recovery.
++extern "C" int gaokun_rpmh_read(char *text, size_t cap) {
++    thread_t empty = THREAD_NULL;
++    if (!gaokun_nap_native() ||
++        !__atomic_compare_exchange_n(&napOwner, &empty, current_thread(), false,
++                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
++    const auto phase = gNap.phase(0);
++    const int n = (phase == GaokunNap::Idle || phase == GaokunNap::Returned)
++        ? rpmhSnapshot(text, cap) : 0;
++    __atomic_store_n(&napOwner, THREAD_NULL, __ATOMIC_RELEASE);
++    return n;
++}
+diff --git a/board/gaokun3/native/GaokunRpmhStats.h b/board/gaokun3/native/GaokunRpmhStats.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b5f92dff71b377ed4ba0f38f441bb68e7ff6957
+--- /dev/null
++++ b/board/gaokun3/native/GaokunRpmhStats.h
+@@ -0,0 +1,76 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++
++// SC8280XP qcom,rpmh-stats. The caller supplies a bounded read-only bus
++// and the architected counter. Never sample during a sleep transition.
++namespace GaokunRpmh {
++constexpr unsigned kBase = 0x48;
++constexpr unsigned kStride = 32;
++enum Mode : unsigned { Aosd, Cxsd, Ddr, Modes };
++struct Record {
++    uint32_t count;
++    uint64_t entered, exited, ticks;
++};
++struct Snapshot {
++    uint64_t begin, end;
++    Record mode[Modes];
++};
++
++inline unsigned modeIndex(uint32_t tag) {
++    if (tag == 0x64736f61) return Aosd; // "aosd"
++    if (tag == 0x64737863) return Cxsd; // "cxsd"
++    if (tag == 0x20726464 || tag == 0x00726464) return Ddr; // "ddr " or "ddr"
++    return Modes;
++}
++
++template<class Bus>
++bool sample(Bus &bus, Snapshot &out) {
++    Snapshot s{};
++    s.begin = bus.counter();
++    uint32_t words[Modes * 8];
++    for (unsigned pass = 0; pass < 2; ++pass) {
++        for (unsigned i = 0; i < Modes * 8; ++i) {
++            uint32_t value;
++            if (!bus.read32(kBase + i * 4, value)) return false;
++            if (pass && value != words[i]) return false;
++            words[i] = value;
++        }
++    }
++    s.end = bus.counter();
++    if (s.end < s.begin) return false;
++    unsigned seen = 0;
++    for (unsigned i = 0; i < Modes; ++i) {
++        const auto *p = &words[i * 8];
++        const unsigned id = modeIndex(p[0]);
++        if (id == Modes || (seen & (1u << id))) return false;
++        seen |= 1u << id;
++        auto pair = [p](unsigned j) { return p[j] | (uint64_t(p[j+1]) << 32); };
++        Record r{p[1], pair(2), pair(4), pair(6)};
++        if (r.entered > r.exited || r.ticks > r.exited) return false;
++        s.mode[id] = r;
++    }
++    out = s;
++    return true;
++}
++
++// Both samples must belong to the same boot. Bound duration by the outer
++// counter window, without comparing firmware timestamps to virtual time.
++inline bool delta(const Snapshot &a, const Snapshot &b, Record (&out)[Modes]) {
++    if (a.end < a.begin || b.begin <= a.end || b.end < b.begin) return false;
++    for (unsigned i = 0; i < Modes; ++i) {
++        const auto &x = a.mode[i];
++        const auto &y = b.mode[i];
++        if (y.count < x.count || y.entered < x.entered || y.exited < x.exited ||
++            y.ticks < x.ticks || y.ticks - x.ticks > b.end - a.begin) return false;
++        if (x.count == y.count &&
++            (x.ticks != y.ticks || x.entered != y.entered || x.exited != y.exited)) return false;
++    }
++    for (unsigned i = 0; i < Modes; ++i) {
++        const auto &x = a.mode[i];
++        const auto &y = b.mode[i];
++        out[i] = {y.count - x.count, y.entered, y.exited, y.ticks - x.ticks};
++    }
++    return true;
++}
++} // namespace GaokunRpmh
+diff --git a/tests/check_rework.py b/tests/check_rework.py
+index 877112b8c9a9f234857c0aa88e39a6c0712d56ca..2dd39dc21733269d8bba7868484530778c3c8835 100644
+--- a/tests/check_rework.py
++++ b/tests/check_rework.py
+@@ -76,7 +76,7 @@ def hosts(work):
+     bluetooth(work)
+     for name in ("gaokun_isa_emu_host", "gaokun_trackpad_host", "gaokun_cover_drain_host", "gaokun_cover_wake_host", "gaokun_usb_store_host", "gaokun_usb_media_host",
+                  "dcvs_host", "gaokun_dcvs_host", "gaokun_scan_snapshot_host", "gaokun_scan_fence_host", "gaokun_wifi_msi_host",
+-                 "gaokun_wc_frame_host", "gaokun_vm_fastpath_host", "gaokun_sleep_io_host", "gaokun_sleep_drain_host", "gaokun_nap_host", "gaokun_wake_host", "gaokun_pon_host", "gaokun_nvme_probe_host", "slbounce_host"):
++                 "gaokun_wc_frame_host", "gaokun_vm_fastpath_host", "gaokun_sleep_io_host", "gaokun_sleep_drain_host", "gaokun_nap_host", "gaokun_rpmh_host", "gaokun_wake_host", "gaokun_pon_host", "gaokun_nvme_probe_host", "slbounce_host"):
+         c = name == "slbounce_host"
+         source = ROOT / "tests" / (name + (".c" if c else ".cpp"))
+         compiler = ["clang", "-std=c11"] if c else ["clang++", "-std=c++17"]
+diff --git a/tests/gaokun_rpmh_host.cpp b/tests/gaokun_rpmh_host.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..8549d5ea4841b049a95c764a6860118207365442
+--- /dev/null
++++ b/tests/gaokun_rpmh_host.cpp
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "../board/gaokun3/native/GaokunRpmhStats.h"
++#include <cassert>
++#include <cstdio>
++
++using namespace GaokunRpmh;
++
++struct Bus {
++    uint32_t words[24] = {0x20726464,0,0,0,0,0,0,0,0x64736f61,0,0,0,0,0,0,0,0x64737863};
++    uint64_t now = 4800000000ULL;
++    unsigned reads = 0, fail = UINT32_MAX, torn = UINT32_MAX;
++    uint64_t counter() { return now++; }
++    bool read32(unsigned offset, uint32_t &value) {
++        assert(offset == 0x48 + (reads % 24) * 4 && offset < 0xa8);
++        unsigned n = reads++;
++        if (n == fail) return false;
++        value = words[n % 24] ^ unsigned(n == torn);
++        return true;
++    }
++    void pair(unsigned i, uint64_t n) {
++        words[i] = uint32_t(n);
++        words[i+1] = uint32_t(n >> 32);
++    }
++};
++
++int main() {
++    Bus bus;
++    Snapshot a{}, b{};
++    assert(sample(bus, a) && bus.reads == 48);
++    // Reconstruct the Linux 7.4.0-rc6 DDR record from debugfs fields.
++    // Tag order, absolute timestamps and sampling bounds are synthetic.
++    bus.now = 7500000000ULL;
++    bus.words[1] = 1;
++    bus.pair(2, 5000000000ULL);
++    bus.pair(4, 7307986432ULL);
++    bus.pair(6, 2307986432ULL);
++    assert(sample(bus, b) && bus.reads == 96);
++    Record diff[Modes]{};
++    assert(delta(a, b, diff));
++    assert(diff[Ddr].count == 1 && diff[Ddr].ticks == 2307986432ULL);
++    assert(diff[Ddr].ticks / 19200 == 120207);
++    assert(!diff[Aosd].ticks && !diff[Cxsd].ticks);
++    assert(!delta(b, a, diff));
++    Snapshot bad = b;
++    bad.begin = bad.end = a.end + 1;
++    assert(!delta(a, bad, diff));
++    bad = b;
++    bad.mode[Ddr].count = 0;
++    assert(!delta(a, bad, diff));
++    bad = a;
++    bad.begin = bad.end = b.end + 1;
++    assert(!delta(b, bad, diff));
++    assert(diff[Ddr].ticks == 2307986432ULL);
++
++    for (unsigned n = 0; n < 48; ++n) {
++        Bus broken;
++        broken.fail = n;
++        assert(!sample(broken, b));
++        Bus changed;
++        changed.torn = n;
++        assert(!sample(changed, b));
++        assert(b.mode[Ddr].ticks == 2307986432ULL);
++    }
++    Bus invalid;
++    invalid.words[0] = 0;
++    assert(!sample(invalid, b));
++    invalid.words[0] = invalid.words[8];
++    assert(!sample(invalid, b));
++    invalid.words[0] = 0x00726464;
++    invalid.pair(2, 100);
++    assert(!sample(invalid, b));
++    invalid.pair(4, 110);
++    invalid.words[1] = 1;
++    invalid.pair(6, 10);
++    assert(sample(invalid, b));
++    puts("PASS RPMh snapshot stability, tag checks, bounds and Linux DDR replay");
++}
