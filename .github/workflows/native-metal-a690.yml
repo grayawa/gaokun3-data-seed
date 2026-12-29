@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI89 Gaokun3 26C62 blank panel gate
+run-name: CI91 Gaokun3 26C62 timed scanout sleep
 on: workflow_dispatch
 permissions:
   contents: read
@@ -191,6 +191,10 @@ jobs:
           pulse_tree_ci90=$(git write-tree)
           test "$pulse_tree_ci90" = 397fc65228e9cb691618b99db0290031d0b1110c
           echo "pulse_tree_ci90=$pulse_tree_ci90" >> ../sources.txt
+          git apply --index --whitespace=error ../bindings/ci91-scan-sleep.patch
+          park_tree_ci91=$(git write-tree)
+          test "$park_tree_ci91" = 2f54e5ddb3b383ea26f5701d692ba9f01ccc62e8
+          echo "park_tree_ci91=$park_tree_ci91" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"
@@ -383,3 +387,21 @@ jobs:
             port/.build/nm_a690_plugin/bundle-receipt.json
             port/.build/efi/slbounce/Gaokun3SlBounce.efi
 
+      - name: Encrypt local CI91 link inputs
+        if: github.ref == 'refs/heads/ci/ci91-scan-sleep'
+        run: |
+          set -euo pipefail
+          command -v gpg >/dev/null || brew install gnupg
+          export GNUPGHOME="$(mktemp -d "$RUNNER_TEMP/keyring.XXXXXXXX")"
+          gpg --batch --import bindings/cache91-public.asc
+          python3 bindings/cache91.py | gpg --batch --trust-model always \
+            --recipient 5D3B4A42FFD22FFC13CCB893ADB6A1DD5CE432B2 --compress-algo none \
+            --encrypt -o "$RUNNER_TEMP/ci91-cache.tar.gz.gpg"
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/ci/ci91-scan-sleep'
+        with:
+          name: ci91-wsl-cache
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          path: ${{ runner.temp }}/ci91-cache.tar.gz.gpg

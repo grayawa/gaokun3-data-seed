@@ -1,0 +1,584 @@
+diff --git a/board/gaokun3/display/GaokunDpuPulse.h b/board/gaokun3/display/GaokunDpuPulse.h
+index 8e454b2169f6902fb981d8e0f8f5514257e4ab0b..10d079901a207bdd2ee093eaed9811f1323c6782 100644
+--- a/board/gaokun3/display/GaokunDpuPulse.h
++++ b/board/gaokun3/display/GaokunDpuPulse.h
+@@ -9,7 +9,7 @@ using namespace GaokunDpuProbe;
+ enum Status : unsigned {
+     Idle, Busy, Ready, Nap, Panel, Map, Presenter, Fence, Surface, Mode,
+     Initial, Stalled, Changed,
+-    Restored=20, StopUnconfirmed, RestartTimeout, LostSurface
++    Restored=20, StopUnconfirmed, RestartTimeout, LostSurface, Cancelled, UnexpectedScan, Resumed
+ };
+ constexpr uint32_t background=1u<<29; // CTL v1 DSPP, never replay
+ constexpr auto enable=kIntf1Base+kIntfTimingEnOff;
+@@ -55,8 +55,8 @@ inline bool moving(Bus &b,uint32_t flush,unsigned steps) {
+     }
+     return false;
+ }
+-template<class Bus,class Guard>
+-Status run(Bus &b,Guard guard,bool pulse) {
++template<class Bus,class Guard,class Wait>
++Status run(Bus &b,Guard guard,bool pulse,Wait park) {
+     const auto flush=b.read(kCtlBase+kCtlFlushRegOff);
+     if((flush & ~background) || !state(b,true,flush))return Initial;
+     if(!moving(b,flush,1))return Stalled;
+@@ -76,6 +76,13 @@ Status run(Bus &b,Guard guard,bool pulse) {
+         if(elapsed>=42000)break;
+         prior=now;
+     }
++    // The callback can wait only after two stable inactive observations.
++    // Recheck before enabling, never sample frame counters on an idle link.
++    Status outcome=StopUnconfirmed;
++    if(stopped) {
++        outcome=park();
++        if(!state(b,false,flush))outcome=UnexpectedScan;
++    }
+     // No early return after disabling. Never OR pending flags into CTL_FLUSH.
+     // On a rejected disable or unexpected routing, restore just master EN.
+     if(b.read(enable)==0 && b.read(slave)==0 && route(b) &&
+@@ -85,6 +92,11 @@ Status run(Bus &b,Guard guard,bool pulse) {
+     // Start a new epoch. Never use a frame from before disable as evidence.
+     if(!moving(b,flush,2))return RestartTimeout;
+     if(!guard())return LostSurface;
+-    return stopped ? Restored : StopUnconfirmed;
++    return stopped ? outcome : StopUnconfirmed;
++}
++
++template<class Bus,class Guard>
++Status run(Bus &b,Guard guard,bool pulse) {
++    return run(b,guard,pulse,[](){return Restored;});
+ }
+ }
+diff --git a/board/gaokun3/native/GaokunBacklightSysctl.c b/board/gaokun3/native/GaokunBacklightSysctl.c
+index 660ba11e154ebf0a709ae0f293a9b2ffe68bc1ab..ec90fe31b906eb6c78c0c6205ace369473d51a42 100644
+--- a/board/gaokun3/native/GaokunBacklightSysctl.c
++++ b/board/gaokun3/native/GaokunBacklightSysctl.c
+@@ -124,11 +124,11 @@ static int gaokun_pulse_sysctl SYSCTL_HANDLER_ARGS {
+     int value=gaokun_pulse_request(0), changed=0;
+     int error=sysctl_io_number(req,value,sizeof value,&value,&changed);
+     if (error || !changed) return error;
+-    if (value!=1 && value!=90) return EINVAL;
++    if (value!=1 && value!=90 && value!=91) return EINVAL;
+     return gaokun_pulse_request(value)<0 ? EBUSY : 0;
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, gaokun_pulse, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_MASKED,
+-            NULL, 0, gaokun_pulse_sysctl, "I", "Dark display only: 1 preflight, 90 pause once and restart, 20 verified");
++            NULL, 0, gaokun_pulse_sysctl, "I", "Dark display only: 1 preflight, 90 pulse, 91 wait for a 20s software nap, 26 resumed");
+ 
+ extern int gaokun_dark_read(char *, size_t);
+ static int gaokun_dark_sysctl SYSCTL_HANDLER_ARGS {
+diff --git a/board/gaokun3/native/GaokunNvme.cpp b/board/gaokun3/native/GaokunNvme.cpp
+index 342d771c98595811f66a3b1a51e6560c067be414..b1395ed35dd8ea45ab52903948b13439be02a8e9 100644
+--- a/board/gaokun3/native/GaokunNvme.cpp
++++ b/board/gaokun3/native/GaokunNvme.cpp
+@@ -1467,26 +1467,63 @@ extern "C" int gaokun_dark_read(char *text,size_t cap) {
+     return n;
+ }
+ 
+-extern "C" unsigned gaokun_pulse_display(bool);
++#include "GaokunPark.h"
++static GaokunPark displayPark{};
++extern "C" unsigned gaokun_pulse_display(bool,bool);
++extern "C" bool gaokun_panel_requested(void);
++extern "C" bool gaokun_park_wait(void);
++extern "C" bool gaokun_park_wait(void) {
++    // Running in a dedicated thread, never inside the PM workloop or the
++    // single-CPU callback. IRQ-disabled entry only claims an atomic token.
++    DrainClock clock{19200000};
++    const auto start=clock.us();
++    displayPark.ready();
++    for(unsigned i=0;i<6000;++i) {
++        const auto phase=gNap.phase(clock.us());
++        if(phase==GaokunNap::Returned && displayPark.entered())return true;
++        if(displayPark.stop(clock.us()-start,gaokun_panel_requested() ||
++            phase==GaokunNap::Rejected || phase==GaokunNap::Expired ||
++            __atomic_load_n(&gNapLastError,__ATOMIC_ACQUIRE)))return false;
++        clock.wait();
++    }
++    return false;
++}
++
++static unsigned pulsePerform(int value) {
++    thread_t empty=THREAD_NULL;
++    if(!gaokun_nap_native() || !__atomic_compare_exchange_n(&napOwner,&empty,current_thread(),false,
++                                                            __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return 3;
++    const auto phase=gNap.phase(0);
++    const bool park=value==91;
++    const bool allowed=park ? phase==GaokunNap::Idle && gaokun_nap_seconds()==20 &&
++        !gNap.previous() && !__atomic_load_n(&gNapLastError,__ATOMIC_ACQUIRE) :
++        (phase==GaokunNap::Idle || phase==GaokunNap::Returned);
++    // The PM requester needs napOwner to arm the normal storage/CPU path.
++    // While Starting, displayPark itself excludes new demand.
++    if(park)__atomic_store_n(&napOwner,THREAD_NULL,__ATOMIC_RELEASE);
++    const auto result=allowed ? gaokun_pulse_display(value!=1,park) : 3u;
++    if(!park)__atomic_store_n(&napOwner,THREAD_NULL,__ATOMIC_RELEASE);
++    return result;
++}
++static void parkWorker(void *,wait_result_t) {
++    displayPark.complete(pulsePerform(91));
++    thread_terminate(current_thread());
++}
+ extern "C" int gaokun_pulse_request(int);
+ extern "C" int gaokun_pulse_request(int value) {
+-    static unsigned status;
+-    unsigned old=__atomic_load_n(&status,__ATOMIC_ACQUIRE);
+-    if(!value)return int(old);
+-    // Results >=20 are terminal for this boot, including recovery failures.
+-    if((value!=1 && value!=90) || old==1 || old>=20 || (value==90 && old!=2) ||
+-       !__atomic_compare_exchange_n(&status,&old,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+-        return -1;
+-    unsigned result=3;
+-    thread_t empty=THREAD_NULL;
+-    if(gaokun_nap_native() && __atomic_compare_exchange_n(&napOwner,&empty,current_thread(),false,
+-                                                          __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+-        const auto phase=gNap.phase(0);
+-        if(phase==GaokunNap::Idle || phase==GaokunNap::Returned)
+-            result=gaokun_pulse_display(value==90);
+-        __atomic_store_n(&napOwner,THREAD_NULL,__ATOMIC_RELEASE);
+-    }
+-    __atomic_store_n(&status,result,__ATOMIC_RELEASE);
++    if(!value)return int(displayPark.load());
++    if(!displayPark.begin(value))return -1;
++    if(value==91) {
++        thread_t thread=THREAD_NULL;
++        if(kernel_thread_start(parkWorker,nullptr,&thread)!=KERN_SUCCESS) {
++            displayPark.complete(3);
++            return -1;
++        }
++        thread_deallocate(thread);
++        return 0;
++    }
++    const auto result=pulsePerform(value);
++    displayPark.complete(result);
+     return int(result);
+ }
+ 
+@@ -1545,7 +1582,7 @@ extern "C" int gaokun_nap_begin(void) {
+     thread_t empty=THREAD_NULL;
+     if (!__atomic_compare_exchange_n(&napOwner,&empty,current_thread(),false,
+                                       __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return 0;
+-    if (!napPrepareDemand()) {
++    if (!displayPark.admit() || !napPrepareDemand()) {
+         gaokun_nap_end();
+         return 0;
+     }
+@@ -1573,7 +1610,7 @@ extern "C" int gaokun_nap_continue(void) {
+ }
+ extern "C" int gaokun_nap_enter(void) {
+     const DrainClock clock{19200000};
+-    return gNap.enter(clock.us(),gaokun_nap_ready() && gSleepIo.drain.idle());
++    return gNap.enter(clock.us(),gaokun_nap_ready() && gSleepIo.drain.idle() && displayPark.claim());
+ }
+ extern "C" void gaokun_nap_finish(void) { gNap.finish(); }
+ extern "C" int gaokun_nap_read(char *text,size_t cap) {
+diff --git a/board/gaokun3/native/GaokunPark.h b/board/gaokun3/native/GaokunPark.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f56c2579f7e1fa54d3cb29e0ad5d0d23c0167a39
+--- /dev/null
++++ b/board/gaokun3/native/GaokunPark.h
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++
++// A display reservation is independent of the software sleep ticket.
++// Only one worker can reach the hardware per boot. Values 20+ are terminal.
++class GaokunPark {
++    unsigned state;
++    enum : unsigned { Starting=1, Qualified=2, Parked=15, Claimed=16, Restoring=17 };
++    bool change(unsigned from,unsigned to) {
++        return __atomic_compare_exchange_n(&state,&from,to,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
++    }
++public:
++    unsigned load() const {return __atomic_load_n(&state,__ATOMIC_ACQUIRE);}
++    bool begin(int cmd) {
++        const auto s=load();
++        if(s==Starting || s>=Parked)return false;
++        if(cmd!=1 && !((cmd==90 || cmd==91) && s==Qualified))return false;
++        return change(s,Starting);
++    }
++    void complete(unsigned result) {__atomic_store_n(&state,result,__ATOMIC_RELEASE);}
++    void ready() {complete(Parked);}
++    bool entered() const {return load()==Claimed;}
++    bool admit() const {
++        const auto s=load();
++        return s!=Starting && s!=Claimed && s!=Restoring;
++    }
++    bool claim() {
++        const auto s=load();
++        if(s==Parked)return change(Parked,Claimed);
++        return s!=Starting && s!=Claimed && s!=Restoring;
++    }
++    bool stop(uint64_t us,bool cancel) {
++        if(!cancel && us<8000000)return false;
++        if(change(Parked,Restoring))return true;
++        // Only the boot CPU ran during the wait. A rejected or abandoned
++        // entry must not strand scanout if the worker gets scheduled again.
++        return (cancel || us>=30000000) && change(Claimed,Restoring);
++    }
++};
+diff --git a/board/gaokun3/native/GaokunSession.cpp b/board/gaokun3/native/GaokunSession.cpp
+index 68743f8516a2389b5bd0db2bc1ee4eb5e866b6be..46f26aa466af8f6cc313dcbd55d83f1e24253f54 100644
+--- a/board/gaokun3/native/GaokunSession.cpp
++++ b/board/gaokun3/native/GaokunSession.cpp
+@@ -1066,8 +1066,10 @@ void run(void *,wait_result_t) {
+ }
+ #if GK3_MAIN
+ extern "C" unsigned gaokun_pulse_present(unsigned (*)(void *,bool (*)(void)),void *);
+-extern "C" unsigned gaokun_pulse_display(bool);
+-extern "C" unsigned gaokun_pulse_display(bool pulse) {
++extern "C" unsigned gaokun_pulse_display(bool,bool);
++extern "C" bool gaokun_park_wait(void);
++extern "C" void gaokun_panel_park(bool);
++extern "C" unsigned gaokun_pulse_display(bool pulse,bool park) {
+     using namespace GaokunDpuPulse;
+     if(!gaokun_desktop_live())return Panel;
+     auto *root=IOService::getPMRootDomain();
+@@ -1077,7 +1079,7 @@ extern "C" unsigned gaokun_pulse_display(bool pulse) {
+     OSSafeReleaseNULL(obj);
+     if(!awake)return Panel;
+     struct PulseBus : DpuRwBus {
+-        bool execute=false;
++        bool execute=false,hold=false;
+         uint64_t us() const {
+             uint64_t ns=0;
+             absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+@@ -1095,17 +1097,23 @@ extern "C" unsigned gaokun_pulse_display(bool pulse) {
+         }
+     } bus;
+     bus.execute=pulse;
++    bus.hold=park;
+     if(!bus.map(kDpu0Base,kDpu0Len) ||
+        (bus.window->getMapOptions() & kIOMapCacheMask)!=kIOMapInhibitCache ||
+        (bus.window->getMapOptions() & kIOMapReadOnly))return Map;
+     if(!gaokun_dark_panel(true))return Panel;
++    if(park)gaokun_panel_park(true);
+     const auto result=gaokun_pulse_present([](void *ptr,bool (*held)(void))->unsigned {
+         auto &b=*static_cast<PulseBus *>(ptr);
+         auto eligible=[&]() { return !gRuntimeRate.pending() && held(); };
+         if(!eligible())return Mode;
+-        return GaokunDpuPulse::run(b,eligible,b.execute);
++        return GaokunDpuPulse::run(b,eligible,b.execute,[&]() {
++            if(!b.hold)return Restored;
++            return eligible() && gaokun_park_wait() ? Resumed : Cancelled;
++        });
+     },&bus);
+-    gaokun_dark_panel(false);
++    if(park)gaokun_panel_park(false);
++    else gaokun_dark_panel(false);
+     return result;
+ }
+ 
+diff --git a/board/gaokun3/patches/r35/backlight.patch b/board/gaokun3/patches/r35/backlight.patch
+index c70d15f275058de5cce4f1a2845426b4c8ee797d..12f30c21887e04379e9a39cd6e3fb52100e67e71 100644
+--- a/board/gaokun3/patches/r35/backlight.patch
++++ b/board/gaokun3/patches/r35/backlight.patch
+@@ -56,7 +56,7 @@
+      uint32_t hwVer[2];
+      uint32_t initCtrl[2];
+      uint32_t initDma[2];
+-@@ -108,12 +113,15 @@
++@@ -108,12 +113,17 @@
+      uint32_t lastIntr[2];
+      uint32_t lastSt0[2];
+      uint32_t lastAck[2];
+@@ -66,6 +66,8 @@
+  BlState gBl = {};
+ +// Sleepable exclusion against CoreBrightness. Never hold scan_gate during DCS.
+ +IOLock *gPanelLock;
+++// Reserve the dark panel without carrying an IOLock across system sleep.
+++static unsigned gPanelPark; // 0 free, 1 reserved, 2 brightness requested
+ +GaokunPanelRate::Report gAdopt;
+  // Newest brightness request from CoreBrightness: (1<<63) | (goal<<16) | fadeMs
+  volatile uint64_t gRequest = 0;
+@@ -73,7 +75,7 @@
+  
+  uint32_t rd32(volatile uint32_t *base, uint32_t off) {
+      return base[off / 4U];
+-@@ -140,10 +148,38 @@
++@@ -140,10 +150,38 @@
+      uint32_t ctrl;
+      uint32_t dmaCtrl;
+      uint32_t trigCtrl;
+@@ -113,7 +115,7 @@
+      DsiSavedState saved[2] = {};
+      bool armed[2] = {};
+  
+-@@ -154,6 +190,7 @@
++@@ -154,6 +192,7 @@
+          saved[i].ctrl = rd32(dsi, kRegCtrl);
+          saved[i].dmaCtrl = rd32(dsi, kRegCmdDmaCtrl);
+          saved[i].trigCtrl = rd32(dsi, kRegTrigCtrl);
+@@ -121,7 +123,7 @@
+          saved[i].intrCtrl = rd32(dsi, kRegIntrCtrl);
+  
+          // Preserve active Video Mode, lanes, and clock; only add CMD_MODE_EN | ENABLE.
+-@@ -161,8 +198,7 @@
++@@ -161,8 +200,7 @@
+  
+          // BIT(28) = EMBED_MODE: DSI controller reads the 4-byte MSM packet header from TPG FIFO.
+          uint32_t dmaCtrl = saved[i].dmaCtrl | kCmdDmaEmbedMode;
+@@ -131,7 +133,7 @@
+          wr32(dsi, kRegCmdDmaCtrl, dmaCtrl);
+  
+          wr32(dsi, kRegTrigCtrl, (saved[i].trigCtrl & ~kTrigDmaMask) | kTrigDmaSw);
+-@@ -177,6 +213,10 @@
++@@ -177,6 +215,10 @@
+          wr32(dsi, kRegTpgCtrl, kTpgDmaFifoEnable);
+          wr32(dsi, kRegTpgDmaInitVal, w0);
+          wr32(dsi, kRegTpgDmaInitVal, w1);
+@@ -142,7 +144,7 @@
+          wr32(dsi, kRegDmaLen, dmaLen);
+          armed[i] = true;
+      }
+-@@ -206,7 +246,7 @@
++@@ -206,7 +248,7 @@
+          gBl.lastSt0[i] = rd32(dsi, kRegStatus0);
+          gBl.lastAck[i] = rd32(dsi, kRegAckErrStatus);
+  
+@@ -151,7 +153,7 @@
+              gBl.doneCnt[i]++;
+          } else {
+              allOk = false;
+-@@ -217,47 +257,58 @@
++@@ -217,47 +259,63 @@
+          wr32(dsi, kRegTpgFifoReset, 1U);
+          wr32(dsi, kRegTpgFifoReset, 0U);
+          wr32(dsi, kRegTpgCtrl, 0U);
+@@ -183,6 +185,11 @@
+ +DsiResult sendDsiBrightness(uint32_t value) {
+ +    if (value != 0U && (value < gaokun_bl::floor || value > kMaxLevel)) return DsiResult::HardFault;
+ +    if (gPanelLock) IOLockLock(gPanelLock);
+++    if (gPanelLock && __atomic_load_n(&gPanelPark,__ATOMIC_ACQUIRE)) {
+++        if(value)__atomic_store_n(&gPanelPark,2u,__ATOMIC_RELEASE);
+++        IOLockUnlock(gPanelLock);
+++        return DsiResult::Busy;
+++    }
+ +    DsiResult res = DsiResult::HardFault;
+      if (value == 0U) {
+ -        const bool ok = sendDsiPacket(0xC0390003U, 0xFF000051U, 8U);
+@@ -240,7 +247,7 @@
+  }
+  
+  } // namespace
+-@@ -268,11 +319,16 @@
++@@ -268,11 +326,16 @@
+      IOWorkLoop *loop = nullptr;
+      IOTimerEventSource *fade = nullptr;
+      IOTimerEventSource *request = nullptr;
+@@ -259,7 +266,7 @@
+      uint64_t start = 0;
+      uint64_t period = 0;
+  
+-@@ -302,7 +358,7 @@
++@@ -302,7 +365,7 @@
+          OSNumber *minMilli = OSNumber::withNumber(static_cast<uint64_t>(kMinNits) * 1000ULL, 32);
+          OSNumber *maxMilli = OSNumber::withNumber(static_cast<uint64_t>(kMaxNits) * 1000ULL, 32);
+          OSNumber *currentMilli = OSNumber::withNumber(
+@@ -268,7 +275,7 @@
+          if (brightness && milliNits && parameters && min && max && current &&
+              minMilli && maxMilli && currentMilli) {
+              brightness->setObject("min", min);
+-@@ -388,29 +444,111 @@
++@@ -388,29 +451,111 @@
+          OSSafeReleaseNULL(calib);
+      }
+  
+@@ -391,7 +398,7 @@
+          from = level;
+          to = goal;
+          start = now();
+-@@ -428,28 +566,21 @@
++@@ -428,28 +573,21 @@
+          }
+      }
+  
+@@ -429,7 +436,7 @@
+              setProperty("backlight-control", true);
+              setProperty("new-backlight-architecture", true);
+              publishCalibration();
+-@@ -457,15 +588,15 @@
++@@ -457,15 +595,15 @@
+          publish(level);
+          registerService();
+          gBl.stage = impersonated ? 4 : 3;
+@@ -448,7 +455,7 @@
+          return kIOReturnSuccess;
+      }
+  
+-@@ -474,27 +605,24 @@
++@@ -474,27 +612,24 @@
+          loop = IOWorkLoop::workLoop();
+          fade = IOTimerEventSource::timerEventSource(this, &GaokunBacklight::fadeStep);
+          request = IOTimerEventSource::timerEventSource(this, &GaokunBacklight::requestFired);
+@@ -489,7 +496,7 @@
+      }
+  
+      IOReturn setProperties(OSObject *properties) override {
+-@@ -504,16 +632,12 @@
++@@ -504,16 +639,12 @@
+          uint32_t goal = 0U;
+          uint64_t milliseconds = 0ULL;
+          if (OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"))) {
+@@ -508,7 +515,7 @@
+              milliseconds = fadePeriod ? ((static_cast<uint64_t>(fadePeriod->unsigned32BitValue()) * 1000ULL) >> 16) : 0ULL;
+              if (milliseconds > 5000ULL) milliseconds = 5000ULL;
+              if (milliseconds > 0ULL) gBl.fadeCnt++;
+-@@ -521,14 +645,7 @@
++@@ -521,14 +652,7 @@
+              return kIOReturnSuccess;
+          }
+  
+@@ -524,7 +531,7 @@
+      }
+  };
+  
+-@@ -545,31 +662,58 @@
++@@ -545,31 +669,64 @@
+  OSMetaClassConstructorInit(GaokunBacklight, IOService, )
+  OSDefineDefaultStructors(GaokunBacklight, IOService)
+  
+@@ -537,7 +544,13 @@
+ +// and the lock both have the lifetime of the kernel.
+ +bool gaokun_panel_lease(bool begin) {
+ +    if(!__atomic_load_n(&gBacklight,__ATOMIC_ACQUIRE) || !gPanelLock)return false;
+-+    if(begin)IOLockLock(gPanelLock);
+++    if(begin) {
+++        IOLockLock(gPanelLock);
+++        if(__atomic_load_n(&gPanelPark,__ATOMIC_ACQUIRE)) {
+++            IOLockUnlock(gPanelLock);
+++            return false;
+++        }
+++    }
+ +    else IOLockUnlock(gPanelLock);
+ +    return true;
+ +}
+@@ -604,7 +617,7 @@
+      if (!mapDsiWindow(gBl.dsi[0], kDsi0Base, kDsiSize) || !mapDsiWindow(gBl.dsi[1], kDsi1Base, kDsiSize)) {
+          gBl.stage = -1;
+          gBl.err = -12;
+-@@ -588,6 +732,9 @@
++@@ -588,6 +745,9 @@
+              return;
+          }
+      }
+@@ -614,7 +627,7 @@
+      gBl.stage = 1;
+  
+      void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+-@@ -611,47 +758,26 @@
++@@ -611,47 +771,38 @@
+          gBl.err = -19;
+          return;
+      }
+@@ -665,12 +678,24 @@
+ +    __atomic_store_n(&gBacklight, backlight, __ATOMIC_RELEASE);
+ +}
+ +
+++// Enter while holding gPanelLock. The presenter gate is released before
+++// leaving, so no DCS transfer can overlap a timing transaction.
+++void gaokun_panel_park(bool enter) {
+++    if(!enter)IOLockLock(gPanelLock);
+++    __atomic_store_n(&gPanelPark,enter?1u:0u,__ATOMIC_RELEASE);
+++    IOLockUnlock(gPanelLock);
+++}
+++bool gaokun_panel_requested(void) {
+++    return __atomic_load_n(&gPanelPark,__ATOMIC_ACQUIRE)==2;
+++}
+++
+ +// Called from an explicit awake diagnostic. Never wait for a DSI transfer.
+ +bool gaokun_dark_panel(bool acquire) {
+ +    if (!acquire) { IOLockUnlock(gPanelLock); return true; }
+ +    if (!__atomic_load_n(&gBacklight,__ATOMIC_ACQUIRE) || !gPanelLock ||
+ +        !IOLockTryLock(gPanelLock)) return false;
+-+    if (!gBl.blEnabled && !gBl.wrUncertain &&
+++    if (!__atomic_load_n(&gPanelPark,__ATOMIC_ACQUIRE) &&
+++        !gBl.blEnabled && !gBl.wrUncertain &&
+ +        __atomic_load_n(&gBl.off,__ATOMIC_ACQUIRE) &&
+ +        !__atomic_load_n(&gBl.effLevel,__ATOMIC_ACQUIRE) &&
+ +        !__atomic_load_n(&gBl.txFail,__ATOMIC_ACQUIRE)) return true;
+diff --git a/tests/check_rework.py b/tests/check_rework.py
+index 45401b8cb6537edc17b987688772a52defffc137..af52bc00b2864689f9d09de967d6090d8c8f1440 100644
+--- a/tests/check_rework.py
++++ b/tests/check_rework.py
+@@ -75,7 +75,7 @@ def hosts(work):
+     print("PASS gaokun_touch_latency_host", flush=True)
+     bluetooth(work)
+     for name in ("gaokun_isa_emu_host", "gaokun_trackpad_host", "gaokun_cover_drain_host", "gaokun_cover_wake_host", "gaokun_usb_store_host", "gaokun_usb_media_host",
+-                 "dcvs_host", "gaokun_dcvs_host", "gaokun_scan_snapshot_host", "gaokun_dark_host", "gaokun_pulse_host", "gaokun_scan_fence_host", "gaokun_wifi_msi_host",
++                 "dcvs_host", "gaokun_dcvs_host", "gaokun_scan_snapshot_host", "gaokun_dark_host", "gaokun_pulse_host", "gaokun_park_host", "gaokun_scan_fence_host", "gaokun_wifi_msi_host",
+                  "gaokun_wc_frame_host", "gaokun_vm_fastpath_host", "gaokun_sleep_io_host", "gaokun_sleep_drain_host", "gaokun_nap_host", "gaokun_rpmh_host", "gaokun_wake_host", "gaokun_pon_host", "gaokun_nvme_probe_host", "slbounce_host"):
+         c = name == "slbounce_host"
+         source = ROOT / "tests" / (name + (".c" if c else ".cpp"))
+diff --git a/tests/gaokun_park_host.cpp b/tests/gaokun_park_host.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9fb0cb94b908fc58199184c9160a8e51531aa4d1
+--- /dev/null
++++ b/tests/gaokun_park_host.cpp
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "../board/gaokun3/native/GaokunPark.h"
++#include "../board/gaokun3/display/GaokunDpuPulse.h"
++#include <cassert>
++
++int main() {
++    for(unsigned test=0;test<8;++test) {
++        GaokunPark gate{};
++        assert(gate.admit() && gate.claim() && !gate.begin(91));
++        assert(gate.begin(1) && !gate.begin(90) && !gate.admit());
++        gate.complete(2);
++        assert(gate.begin(91) && !gate.claim());
++        gate.ready();
++        assert(gate.admit() && !gate.begin(1));
++        assert(!gate.stop(7999999,false));
++        if(test&1) {
++            assert(gate.claim() && gate.entered() && !gate.admit());
++            assert(!gate.stop(8000000,false));
++            assert(!gate.stop(29999999,false));
++            if(test&2)assert(gate.stop(30000000,false));
++            else if(test&4)assert(gate.stop(4444,true));
++            else {
++                gate.complete(GaokunDpuPulse::Resumed);
++                assert(!gate.begin(1) && gate.claim());
++                continue;
++            }
++        } else assert(gate.stop((test&2)?1:8000000,test&2));
++        assert(!gate.claim() && !gate.entered() && !gate.admit());
++        gate.complete(GaokunDpuPulse::Cancelled);
++        assert(!gate.begin(91) && gate.admit() && gate.claim());
++    }
++    puts("PASS stopped-timing handoff, admission, cancellation, deadline and return");
++}
+diff --git a/tests/gaokun_pulse_host.cpp b/tests/gaokun_pulse_host.cpp
+index 11d4b80360e19bac1456736937922338dfca6859..937a2dd05aee5caadec2cdeb8b5ab072e1f8a65a 100644
+--- a/tests/gaokun_pulse_host.cpp
++++ b/tests/gaokun_pulse_host.cpp
+@@ -19,7 +19,7 @@ struct Model {
+     void master(bool on) {
+         assert(on ? phase==1 : !phase);
+         if(on) {
+-            assert(elapsed>=20 && elapsed<=42);
++            assert((elapsed>=20 && elapsed<=42) || elapsed==20020);
+             frames=0;
+         }
+         phase=on?2:1;
+@@ -79,5 +79,19 @@ int main() {
+     assert(run(b,[&](){return !b.phase;},true)==LostSurface && b.events==123 && b.en);
+     b={}; b.drop=enable+1;
+     assert(run(b,ok,true)==Initial && !b.events);
++    b={};
++    auto sleep=[&](){
++        assert(!b.active && !b.en && b.elapsed==20);
++        for(unsigned i=0;i<20000;++i)b.waitMs();
++        return Resumed;
++    };
++    assert(run(b,ok,true,sleep)==Resumed && b.events==123 && b.en);
++    b={};
++    assert(run(b,ok,true,[](){return Cancelled;})==Cancelled && b.en);
++    b={};
++    auto early=[&](){b.active=3;return Resumed;};
++    assert(run(b,ok,true,early)==UnexpectedScan && b.en);
++    b={}; b.ignore=true;
++    assert(run(b,ok,true,sleep)==StopUnconfirmed && b.en);
+     puts("PASS DPU pulse, no slave writes, bounded master restart, dual-frame recovery");
+ }
