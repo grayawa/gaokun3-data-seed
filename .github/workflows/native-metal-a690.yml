@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI88 Gaokun3 26C62 backlight isolation
+run-name: CI89 Gaokun3 26C62 blank panel gate
 on: workflow_dispatch
 permissions:
   contents: read
@@ -183,6 +183,10 @@ jobs:
           blank_tree=$(git write-tree)
           test "$blank_tree" = 8816605d95532a357ea2a738cdcb48dcdd9f5a31
           echo "blank_tree=$blank_tree" >> ../sources.txt
+          git apply --index --whitespace=error ../bindings/ci89-quiesce.patch
+          dark_tree_ci89=$(git write-tree)
+          test "$dark_tree_ci89" = d7d3aedede76534e803dcd41bb5fe2b7ec4e2d8f
+          echo "dark_tree_ci89=$dark_tree_ci89" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"
