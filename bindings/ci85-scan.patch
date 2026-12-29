@@ -76,7 +76,7 @@ index eda94b1f19ab396778ba12b8e8745d1b87de0a34..bba32f82890227e79b5868868d7f003c
      if (gaokun_pon_request(mode)) return false;
      for (unsigned i=0;i<100;i++) {
 diff --git a/board/gaokun3/native/GaokunSession.cpp b/board/gaokun3/native/GaokunSession.cpp
-index 7fded4dd69fa3d11e8e03f127e1afa30f2df1871..a1ceecfacc6b4c95188c1e2ea6579e30f29c1695 100644
+index 7fded4dd69fa3d11e8e03f127e1afa30f2df1871..cb5a4113b76a26652f1d0dfdd1695845de685e26 100644
 --- a/board/gaokun3/native/GaokunSession.cpp
 +++ b/board/gaokun3/native/GaokunSession.cpp
 @@ -10,6 +10,8 @@
@@ -118,7 +118,7 @@ index 7fded4dd69fa3d11e8e03f127e1afa30f2df1871..a1ceecfacc6b4c95188c1e2ea6579e30
 +    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
 +    auto ticks=[]() {
 +        uint64_t v;
-+        __asm__ volatile("isb; mrs %0, cntvct_el0; isb" : "=r"(v) :: "memory");
++        __asm__ volatile("isb\n\tmrs %0, cntvct_el0\n\tisb" : "=r"(v) :: "memory");
 +        return v;
 +    };
 +    return GaokunDpuProbe::scanSnapshot(bus,ticks,uint32_t(freq),text,cap);

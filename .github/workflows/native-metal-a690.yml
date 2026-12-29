@@ -169,7 +169,7 @@ jobs:
           echo "cover_timeout_tree=$cover_timeout_tree" >> ../sources.txt
           git apply --index --whitespace=nowarn ../bindings/ci85-scan.patch
           scan_tree=$(git write-tree)
-          test "$scan_tree" = 2fbeefccd2ec212e075c059faa9fd41900f9636c
+          test "$scan_tree" = 0d72cefb290c6e2ff8e41b7a3546a9037b8917d9
           echo "scan_tree=$scan_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
