@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI85 Gaokun3 26C62 display sleep counters
+run-name: CI86 Gaokun3 26C62 CPU sleep order
 on: workflow_dispatch
 permissions:
   contents: read
@@ -171,6 +171,10 @@ jobs:
           scan_tree=$(git write-tree)
           test "$scan_tree" = 0d72cefb290c6e2ff8e41b7a3546a9037b8917d9
           echo "scan_tree=$scan_tree" >> ../sources.txt
+          git apply --index --whitespace=nowarn ../bindings/ci86-order.patch
+          order_tree=$(git write-tree)
+          test "$order_tree" = 1afa478b6bc4ccae6e76af240abc32fb4e4d117e
+          echo "order_tree=$order_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"

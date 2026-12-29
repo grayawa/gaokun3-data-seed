@@ -1,0 +1,192 @@
+diff --git a/board/gaokun3/native/GaokunNvme.cpp b/board/gaokun3/native/GaokunNvme.cpp
+index bba32f82890227e79b5868868d7f003c9777ca53..7cb099d337641eb6c2e23e640a1dffd006600d99 100644
+--- a/board/gaokun3/native/GaokunNvme.cpp
++++ b/board/gaokun3/native/GaokunNvme.cpp
+@@ -411,6 +411,9 @@ size_t panicFrames(char *out,size_t size,void *frame,uintptr_t caller) {
+ }
+ }
+ 
++#if GK3_MAIN
++static void napPanic(char *out,size_t cap);
++#endif
+ extern "C" void gaokun_log_panic(const char *format, va_list *args, unsigned long caller) {
+     if (__atomic_exchange_n(&firstPanic, 1, __ATOMIC_ACQ_REL) || !beginLog()) return;
+     LogIO io{LogIO::ms() + 300};
+@@ -426,6 +429,10 @@ extern "C" void gaokun_log_panic(const char *format, va_list *args, unsigned lon
+     }
+     size_t used=strlen(text);
+     text[used++]='\n';
++#if GK3_MAIN
++    napPanic(text+used,sizeof(text)-used);
++    used+=strnlen(text+used,sizeof(text)-used);
++#endif
+     used+=panicFrames(text+used,sizeof(text)-used,__builtin_frame_address(0),caller);
+ #if GK3_USB_HOST
+     gaokun_cover_panic(text+used,sizeof(text)-used);
+@@ -1307,6 +1314,21 @@ extern "C" int gaokun_nap_queue(void);
+ extern "C" int gaokun_nap_continue(void);
+ extern "C" void gaokun_nap_pm(unsigned error);
+ static uint32_t gNapChecks, gNapLastError, gNapContinued;
++// Panic path. Read only counters and the executing core affinity, with no
++// allocation, waits or hardware transactions. The phase may be from the last
++// sleep until the boot core enters its wait, so record both cycle counters.
++static void napPanic(char *out,size_t cap) {
++    const auto cycle=__atomic_load_n(&gNapContinued,__ATOMIC_ACQUIRE);
++    if (!cycle || cap<256) return;
++    const auto &s=armcpu_sleep_stats;
++    uint64_t mpidr;
++    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
++    snprintf(out,cap,"NAP cpu=%x cycle=%u state=%u phase=%u entries=%u hqsi=%x/%x/%x/%x first=%x offerr=%u unarmed=%u irq=%u\n",
++        unsigned(mpidr&0xffff),cycle,gNap.phase(0),s.phase,s.entries,
++        napMask(0),napMask(1),napMask(2),napMask(3),napMask(4),
++        s.cpu_off_failures,s.unarmed,s.last_intid);
++}
++
+ extern "C" int gaokun_nap_enter(void);
+ extern "C" void gaokun_nap_finish(void);
+ extern "C" int gaokun_nap_read(char *,size_t);
+@@ -1506,6 +1528,7 @@ extern "C" void gaokun_nap_pm(unsigned error) {
+ }
+ extern "C" int gaokun_nap_continue(void) {
+     if (!gaokun_nap_ready() || !gNap.continueSleep(DrainClock{19200000}.us())) return 0;
++    for (auto &mask : gaokun_nap_masks) __atomic_store_n(&mask,0u,__ATOMIC_RELAXED);
+     __atomic_fetch_add(&gNapContinued,1u,__ATOMIC_RELEASE);
+     return 1;
+ }
+diff --git a/board/gaokun3/native/GaokunSleepSnapshot.inc b/board/gaokun3/native/GaokunSleepSnapshot.inc
+index e4cf1cabbc18c8de866bbbb893bce4e0d9dfd49e..1935519ddc153413696cfd5b6d9c00ee1def9079 100644
+--- a/board/gaokun3/native/GaokunSleepSnapshot.inc
++++ b/board/gaokun3/native/GaokunSleepSnapshot.inc
+@@ -4,6 +4,7 @@
+ #include "ArmCpuSleep.h"
+ static_assert(sizeof(struct armcpu_sleep_stats) == ARMCPU_SLEEP_STATS_SIZE, "ArmCpu sleep ABI");
+ extern "C" {
++extern uint32_t gaokun_nap_masks[5];
+ extern volatile struct armcpu_sleep_stats armcpu_sleep_stats;
+ extern volatile uint32_t armcpu_smp_step[8], armcpu_smp_fail[8], armcpu_core_timer[8];
+ extern volatile uint32_t armcpu_smp_conduit, armcpu_smp_running, armcpu_cpu_init_completed;
+@@ -12,6 +13,10 @@ extern void (*arm64_platform_sleep_hook)(boolean_t);
+ int gaokun_sleep_read(char *, size_t);
+ }
+ 
++static uint32_t napMask(unsigned i) {
++    return __atomic_load_n(&gaokun_nap_masks[i], __ATOMIC_RELAXED);
++}
++
+ extern "C" int gaokun_sleep_read(char *text, size_t cap) {
+     uint32_t disabled = ~0u;
+     if (!PE_get_default("sleep-disabled", &disabled, sizeof(disabled))) disabled = ~0u;
+@@ -28,7 +33,7 @@ extern "C" int gaokun_sleep_read(char *text, size_t cap) {
+     const int len = snprintf(text, cap,
+         "v=1 dt=%u hook=%u psci=%u secondary=%u init=%u step7=%x fail=%x hz=%llu now=%llu "
+         "timers=%u/%u/%u/%u/%u/%u/%u/%u quiesce=%u halt=%u phase=%u entries=%u "
+-        "reason=%u ticks=%llu unarmed=%u offerr=%u outstanding=%u active=%u/%u/%u done=%u errors=%u",
++        "reason=%u ticks=%llu unarmed=%u offerr=%u outstanding=%u active=%u/%u/%u done=%u hqsi=%x/%x/%x/%x first=%x errors=%u",
+         disabled, unsigned(arm64_platform_sleep_hook != nullptr), armcpu_smp_conduit,
+         armcpu_smp_running, armcpu_cpu_init_completed, ready, fail,
+         (unsigned long long)hz, (unsigned long long)now,
+@@ -37,6 +42,6 @@ extern "C" int gaokun_sleep_read(char *text, size_t cap) {
+         armcpu_quiesce_calls, armcpu_halt_calls, s.phase, s.entries, s.last_reason,
+         (unsigned long long)s.asleep_ticks, s.unarmed, s.cpu_off_failures,
+         io.get(io.outstanding), io.get(io.active[0]), io.get(io.active[1]), io.get(io.active[2]),
+-        io.get(io.completed), io.get(io.failed));
++        io.get(io.completed), napMask(0), napMask(1), napMask(2), napMask(3), napMask(4), io.get(io.failed));
+     return len > 0 && size_t(len) < cap ? len+1 : 0;
+ }
+diff --git a/board/gaokun3/patches/armcpu/nap.patch b/board/gaokun3/patches/armcpu/nap.patch
+index a6124952ee54ceff468893c2520a76362c73f6eb..fb5490ea66d4f910a86e3196baacca895dfda790 100644
+--- a/board/gaokun3/patches/armcpu/nap.patch
++++ b/board/gaokun3/patches/armcpu/nap.patch
+@@ -1,6 +1,16 @@
+ --- a/ArmCpu.cpp
+ +++ b/ArmCpu.cpp
+-@@ -112,6 +112,10 @@
++@@ -51,6 +51,9 @@
++ volatile uint64_t armcpu_irq_long_drains = 0;
++ volatile uint32_t armcpu_irq_drain_most = 0;
++ volatile uint32_t armcpu_quiesce_calls = 0,armcpu_halt_calls = 0;
+++// Diagnostic only. Halt, quiesce, CPU_ON request, initCPU and first init bit.
+++// The PM worker clears these before admitting each full system sleep.
+++uint32_t gaokun_nap_masks[5];
++ // Secondary-CPU bring-up evidence (smp=1). Step values: 1 nub started, 2 registered, 3 start thread running,
++ // 4 PSCI CPU_ON issued, 5 entered initCPU on the new core, 6 GIC redistributor ready, 7 running.
++ volatile uint32_t armcpu_smp_requested = 0, armcpu_smp_running = 0, armcpu_smp_conduit = 0;
++@@ -112,6 +115,10 @@
+  // as the core takes to leave idle. The rows of armcpu_stats_row measure that time (timer late, in idle).
+  static uint32_t gIdleLatencyNs = 0;
+  // Platform sleep (see the functions above ArmCpu::enableCPUTimeBase).
+@@ -11,7 +21,7 @@
+  static bool gSleepEnabled = false;                         // platform-sleep=1
+  static bool gSleepHvc = false;                             // the PSCI conduit, from /psci
+  static uint32_t gSleepWakeAfterS = 0;                      // platform-sleep-wake-after=<seconds>; 0 none
+-@@ -633,6 +637,14 @@
++@@ -633,6 +640,14 @@
+      PE_parse_boot_argn ("platform-sleep", &sleep, sizeof (sleep));
+      unsigned wakeAfter = 0;
+      PE_parse_boot_argn ("platform-sleep-wake-after", &wakeAfter, sizeof (wakeAfter));
+@@ -26,7 +36,19 @@
+      gSleepWakeAfterS = wakeAfter;
+      if (sleep == 1 && &arm64_platform_sleep_hook && !skipGic && psciConduit (&gSleepHvc)) {
+        gSleepEnabled = true;
+-@@ -1177,6 +1189,18 @@
++@@ -800,5 +815,11 @@
++ void ArmCpu::initCPU (bool boot)
++ {
+++  if (gGaokunNap && !boot && logicalId < 8) {
+++    uint32_t empty = 0;
+++    const uint32_t bit = 1U << logicalId;
+++    (void)__atomic_compare_exchange_n (&gaokun_nap_masks[4], &empty, bit, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+++    __atomic_fetch_or (&gaokun_nap_masks[3], bit, __ATOMIC_RELAXED);
+++  }
++   if (secondary) {
++     // !boot: the core comes back from platform sleep (CPU_OFF, then CPU_ON through the reset vector) and is set up as at its first
++     // start; only the start-up counters are left alone.
++@@ -1177,6 +1198,18 @@
+    if (id < 1020) { __asm__ volatile ("msr icc_eoir1_el1, %0\n\tisb" :: "r" (id) : "memory"); }
+  }
+  
+@@ -45,7 +67,7 @@
+  // The boot core, interrupts masked: only the board's enabled wake sources stay on at the distributor, and the CPU interface's Group 1 is
+  // on so that WFI ends on a pending one. A wake source the board accepts stays pending for its driver to take after the wake; every other
+  // interrupt is acknowledged and ended, and a line that keeps firing after the board turned it down (ARMCPU_SLEEP_STORM_LIMIT times in a
+-@@ -1188,6 +1212,9 @@
++@@ -1188,6 +1221,9 @@
+    volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
+    __asm__ volatile ("msr daifset, #15" ::: "memory");
+    const struct armcpu_sleep_board *board = __atomic_load_n (&gSleepBoard, __ATOMIC_ACQUIRE);
+@@ -55,7 +77,7 @@
+    st.phase = 2;
+    if (gDist == 0) {
+      st.unarmed = st.unarmed + 1;
+-@@ -1282,11 +1309,32 @@
++@@ -1282,11 +1318,32 @@
+    st.phase = 5;
+  }
+  
+@@ -88,3 +110,26 @@
+  }
+  
+  void ArmCpu::enableCPUTimeBase (bool enabled)
++@@ -1298,5 +1355,6 @@
++ void ArmCpu::quiesceCPU (void)
++ {
+++  if (gGaokunNap && logicalId < 8) { __atomic_fetch_or (&gaokun_nap_masks[1], 1U << logicalId, __ATOMIC_RELAXED); }
++   armcpu_quiesce_calls=armcpu_quiesce_calls+1;
++   // System sleep: XNU's cpu_sleep (no USE_APPLEARMSMP on this kernel) only calls this, and a return is a "zombie processor" panic.
++   // ml_arm_sleep takes the core to the platform hook above; the boot core comes back through arm_init_cpu, never here.
++@@ -1314,6 +1372,7 @@
++ // down from its own context (cpu_sleep → quiesceCPU): only the state is recorded here.
++ void ArmCpu::haltCPU (void)
++ {
+++  if (gGaokunNap && logicalId < 8) { __atomic_fetch_or (&gaokun_nap_masks[0], 1U << logicalId, __ATOMIC_RELAXED); }
++   armcpu_halt_calls=armcpu_halt_calls+1;
++   setCPUState (kIOCPUStateStopped);
++ }
++@@ -1361,6 +1420,7 @@
++   // This PE already answered the one early CPU_ON. Only release the
++   // holding pen on its first boot. Ordinary PSCI resumes are unchanged.
++   const bool held = (affinity & 0xff00ffffffULL) == 0x100 && !armcpu_cpu_init_completed;
+++  if (gGaokunNap && armcpu_cpu_init_completed && logicalId < 8) { __atomic_fetch_or (&gaokun_nap_masks[2], 1U << logicalId, __ATOMIC_RELAXED); }
++   int64_t result = held ? gaokun_cpu8_release (entry)
++                         : psciCall (hvc, 0xc4000003ULL, affinity & 0xff00ffffffULL, entry, 0);
++   if (held) IOLog ("GK3C8: release=%d logical=%u\n", static_cast<int>(result), logicalId);
