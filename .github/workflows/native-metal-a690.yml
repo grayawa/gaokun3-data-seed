@@ -1,5 +1,5 @@
 name: Clean Gaokun3 upstream build
-run-name: CI84 Gaokun3 26C62 USB cover resume
+run-name: CI85 Gaokun3 26C62 display sleep counters
 on: workflow_dispatch
 permissions:
   contents: read
@@ -167,6 +167,10 @@ jobs:
           cover_timeout_tree=$(git write-tree)
           test "$cover_timeout_tree" = 4c129b9f278bf5f089550689bf74d4a8e1c467ec
           echo "cover_timeout_tree=$cover_timeout_tree" >> ../sources.txt
+          git apply --index --whitespace=nowarn ../bindings/ci85-scan.patch
+          scan_tree=$(git write-tree)
+          test "$scan_tree" = 2fbeefccd2ec212e075c059faa9fd41900f9636c
+          echo "scan_tree=$scan_tree" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
           echo "RUSTUP_HOME=$PWD/.build/rustup" >> "$GITHUB_ENV"

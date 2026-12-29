@@ -1,0 +1,188 @@
+diff --git a/board/gaokun3/display/GaokunDpuProbe.h b/board/gaokun3/display/GaokunDpuProbe.h
+index 6c1b95649c181c6e8e331fa3c2caaab5e7124135..9dc2785d0a7887157d7244b78df3c9c53cf35d5a 100644
+--- a/board/gaokun3/display/GaokunDpuProbe.h
++++ b/board/gaokun3/display/GaokunDpuProbe.h
+@@ -107,6 +107,22 @@ inline bool readScan(const Bus &bus, Scan &out) {
+     return true;
+ }
+ 
++// Bound the instant of a dual-link sample. The caller compares raw frame
++// counters across sleep, independently of software flips or clock offsets.
++template<class Bus, class Clock>
++inline int scanSnapshot(const Bus &bus, Clock ticks, uint32_t freq, char *text, size_t cap) {
++    if (!freq || !text || !cap) return 0;
++    Scan scan{};
++    const uint64_t start = ticks();
++    if (!readScan(bus, scan) || scan.activeMask != 3) return 0;
++    const uint64_t end = ticks();
++    if (end < start || end - start > freq / 1000) return 0;
++    const int n = snprintf(text, cap, "v=1 freq=%u start=%llu end=%llu en=%u active=%u left=%u right=%u",
++        freq, (unsigned long long)start, (unsigned long long)end, scan.enableMask,
++        scan.activeMask, scan.master, scan.secondary);
++    return n > 0 && size_t(n) < cap ? n + 1 : 0;
++}
++
+ struct IntfInfo {
+     uint32_t en;
+     uint32_t status;
+diff --git a/board/gaokun3/native/GaokunBacklightSysctl.c b/board/gaokun3/native/GaokunBacklightSysctl.c
+index 3c0a6af29efbffe8631a17c37e552291d621e19d..e7ced77589924d640ecc222238d9cce4c8d043c6 100644
+--- a/board/gaokun3/native/GaokunBacklightSysctl.c
++++ b/board/gaokun3/native/GaokunBacklightSysctl.c
+@@ -92,6 +92,18 @@ static int gaokun_wake_sysctl SYSCTL_HANDLER_ARGS {
+ SYSCTL_PROC(_kern, OID_AUTO, gaokun_wake, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+             NULL, 0, gaokun_wake_sysctl, "A", "PMIC power and parent interrupt snapshots");
+ 
++extern int gaokun_scan_read(char *, size_t);
++static int gaokun_scan_sysctl SYSCTL_HANDLER_ARGS {
++#pragma unused(oidp, arg1, arg2)
++    if (req->newptr || kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
++    char text[160];
++    if (!req->oldptr) return SYSCTL_OUT(req, NULL, sizeof(text));
++    const int n = gaokun_scan_read(text, sizeof(text));
++    return gaokun_snapshot_out(req, text, sizeof(text), n);
++}
++SYSCTL_PROC(_kern, OID_AUTO, gaokun_scan, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++            NULL, 0, gaokun_scan_sysctl, "A", "Awake dual DPU frame counters and virtual timer bounds");
++
+ extern int gaokun_sleep_read(char *, size_t);
+ static int gaokun_sleep_sysctl SYSCTL_HANDLER_ARGS {
+ #pragma unused(oidp, arg1, arg2)
+diff --git a/board/gaokun3/native/GaokunNvme.cpp b/board/gaokun3/native/GaokunNvme.cpp
+index eda94b1f19ab396778ba12b8e8745d1b87de0a34..bba32f82890227e79b5868868d7f003c9777ca53 100644
+--- a/board/gaokun3/native/GaokunNvme.cpp
++++ b/board/gaokun3/native/GaokunNvme.cpp
+@@ -1415,6 +1415,22 @@ extern "C" int gaokun_nap_native(void) {
+     return PE_parse_boot_argn("gkr",&mode,sizeof(mode)) && mode==4 && gaokun_nap_enabled();
+ }
+ 
++// Serialize this diagnostic with both sleep preparation and cover recovery.
++// A failed observation must leave the current nap phase untouched.
++extern "C" int gaokun_display_scan(char *,size_t);
++extern "C" int gaokun_scan_read(char *,size_t);
++extern "C" int gaokun_scan_read(char *text,size_t cap) {
++    thread_t empty=THREAD_NULL;
++    if (!gaokun_nap_native() ||
++        !__atomic_compare_exchange_n(&napOwner,&empty,current_thread(),false,
++                                     __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return 0;
++    const auto phase=gNap.phase(0);
++    const int n=(phase==GaokunNap::Idle || phase==GaokunNap::Returned)
++        ? gaokun_display_scan(text,cap) : 0;
++    __atomic_store_n(&napOwner,THREAD_NULL,__ATOMIC_RELEASE);
++    return n;
++}
++
+ static bool napPonStep(int mode,int expected) {
+     if (gaokun_pon_request(mode)) return false;
+     for (unsigned i=0;i<100;i++) {
+diff --git a/board/gaokun3/native/GaokunSession.cpp b/board/gaokun3/native/GaokunSession.cpp
+index 7fded4dd69fa3d11e8e03f127e1afa30f2df1871..a1ceecfacc6b4c95188c1e2ea6579e30f29c1695 100644
+--- a/board/gaokun3/native/GaokunSession.cpp
++++ b/board/gaokun3/native/GaokunSession.cpp
+@@ -10,6 +10,8 @@
+ #include <sys/systm.h>
+ #include <pexpert/pexpert.h>
+ #if GK3_MAIN
++#include <IOKit/pwr_mgt/RootDomain.h>
++#include <libkern/c++/OSNumber.h>
+ #include <kern/clock.h>
+ #include <mach/mach_time.h>
+ #include "GaokunWifiBoot.h"
+@@ -123,8 +125,8 @@ bool gaokun_rotation_active(void);
+ void gaokun_wifi_w1_probe(void);
+ void gaokun_video_probe(void);
+ void gaokun_speaker_start(void);
+-#if GK3_IRIS_VT
+ bool gaokun_desktop_live(void);
++#if GK3_IRIS_VT
+ void gaokun_vt_boot_start(void);
+ #endif
+ unsigned gaokun_wifi_w1_rows(char (*)[96]);
+@@ -335,6 +337,28 @@ Removal removals[8];
+ #endif
+ }
+ #if GK3_MAIN
++// Called with software sleep admission reserved. No MMIO in a PM callback.
++extern "C" int gaokun_display_scan(char *, size_t);
++extern "C" int gaokun_display_scan(char *text, size_t cap) {
++    if (!gaokun_desktop_live()) return 0;
++    auto *root=IOService::getPMRootDomain();
++    auto *obj=root ? root->copyProperty("System Capabilities") : nullptr;
++    auto *num=OSDynamicCast(OSNumber,obj);
++    const bool awake=num && num->unsigned32BitValue()==15;
++    OSSafeReleaseNULL(obj);
++    if (!awake) return 0;
++    gaokun::ReadBus bus;
++    if (!bus.map(GaokunDpuProbe::kDpu0Base,GaokunDpuProbe::kDpu0Len)) return 0;
++    uint64_t freq;
++    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
++    auto ticks=[]() {
++        uint64_t v;
++        __asm__ volatile("isb; mrs %0, cntvct_el0; isb" : "=r"(v) :: "memory");
++        return v;
++    };
++    return GaokunDpuProbe::scanSnapshot(bus,ticks,uint32_t(freq),text,cap);
++}
++
+ extern "C" void gaokun_pmap_window(unsigned cpu,uint64_t start,uint64_t acquired,
+                                    uint64_t end,unsigned leaves,bool cut) {
+     if(cpu>=8 || acquired<start || end<acquired)return;
+diff --git a/tests/check_rework.py b/tests/check_rework.py
+index 11ef5bc5e4b337e784c5984ecd47664cdc5f6142..877112b8c9a9f234857c0aa88e39a6c0712d56ca 100644
+--- a/tests/check_rework.py
++++ b/tests/check_rework.py
+@@ -75,7 +75,7 @@ def hosts(work):
+     print("PASS gaokun_touch_latency_host", flush=True)
+     bluetooth(work)
+     for name in ("gaokun_isa_emu_host", "gaokun_trackpad_host", "gaokun_cover_drain_host", "gaokun_cover_wake_host", "gaokun_usb_store_host", "gaokun_usb_media_host",
+-                 "dcvs_host", "gaokun_dcvs_host", "gaokun_scan_fence_host", "gaokun_wifi_msi_host",
++                 "dcvs_host", "gaokun_dcvs_host", "gaokun_scan_snapshot_host", "gaokun_scan_fence_host", "gaokun_wifi_msi_host",
+                  "gaokun_wc_frame_host", "gaokun_vm_fastpath_host", "gaokun_sleep_io_host", "gaokun_sleep_drain_host", "gaokun_nap_host", "gaokun_wake_host", "gaokun_pon_host", "gaokun_nvme_probe_host", "slbounce_host"):
+         c = name == "slbounce_host"
+         source = ROOT / "tests" / (name + (".c" if c else ".cpp"))
+diff --git a/tests/gaokun_scan_snapshot_host.cpp b/tests/gaokun_scan_snapshot_host.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a71a603ff0de95c6d0225d4ba31b7cebdb78fe02
+--- /dev/null
++++ b/tests/gaokun_scan_snapshot_host.cpp
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "../board/gaokun3/display/GaokunDpuProbe.h"
++#include <cassert>
++#include <cstring>
++
++using namespace GaokunDpuProbe;
++
++struct Bus {
++    uint32_t second = 1, frame = 42;
++    bool torn = false;
++    mutable unsigned reads = 0;
++    uint32_t read(uint32_t offset) const {
++        if (offset == kIntf1Base + kIntfFrameCntOff) return frame + (torn ? reads++ : 0);
++        if (offset == kIntf2Base + kIntfFrameCntOff) return 43;
++        if (offset == kIntf2Base + kIntfStatusOff) return second;
++        return 1;
++    }
++};
++
++int main() {
++    char text[160];
++    auto sample = [&](Bus bus, uint64_t end, size_t cap = 160) {
++        bool first = true;
++        auto clock = [&]() -> uint64_t {
++            if (!first) return end;
++            first = false;
++            return 100;
++        };
++        return scanSnapshot(bus,clock,19200000,text,cap);
++    };
++    const int n = sample({},110);
++    assert(n == int(strlen(text)) + 1);
++    assert(!strcmp(text,"v=1 freq=19200000 start=100 end=110 en=3 active=3 left=42 right=43"));
++    assert(!sample({},110,n-1));
++    assert(!sample({},99));
++    assert(!sample({},19301));
++    assert(!sample({0},110));
++    assert(!sample({1,UINT32_MAX},110));
++    assert(!sample({1,42,true},110));
++}
