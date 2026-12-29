@@ -134,7 +134,7 @@ index bf03cad1b028551497836d51e69feddd14f73c82..e65230bad6e70d6eb5adb9f81fce1910
  
  static bool napPonStep(int mode,int expected) {
 diff --git a/board/gaokun3/native/GaokunSession.cpp b/board/gaokun3/native/GaokunSession.cpp
-index cb5a4113b76a26652f1d0dfdd1695845de685e26..c66a4944c54a90d4d6acbb9432c2aa3293d6452a 100644
+index cb5a4113b76a26652f1d0dfdd1695845de685e26..8a622fe0ecfdb0ae1bfff047baa68dac857328b1 100644
 --- a/board/gaokun3/native/GaokunSession.cpp
 +++ b/board/gaokun3/native/GaokunSession.cpp
 @@ -16,6 +16,7 @@
@@ -164,7 +164,7 @@ index cb5a4113b76a26652f1d0dfdd1695845de685e26..c66a4944c54a90d4d6acbb9432c2aa32
 +    if (!awake) return 0;
 +    auto ticks=[]() {
 +        uint64_t v;
-+        __asm__ volatile("isb\\n\\tmrs %0, cntvct_el0\\n\\tisb" : "=r"(v) :: "memory");
++        __asm__ volatile("isb\n\tmrs %0, cntvct_el0\n\tisb" : "=r"(v) :: "memory");
 +        return v;
 +    };
 +    auto owner=[](auto sample) {

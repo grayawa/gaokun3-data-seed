@@ -185,7 +185,7 @@ jobs:
           echo "blank_tree=$blank_tree" >> ../sources.txt
           git apply --index --whitespace=error ../bindings/ci89-quiesce.patch
           dark_tree_ci89=$(git write-tree)
-          test "$dark_tree_ci89" = d7d3aedede76534e803dcd41bb5fe2b7ec4e2d8f
+          test "$dark_tree_ci89" = d975e23b37955d9965a72b0a575521bff34f37c2
           echo "dark_tree_ci89=$dark_tree_ci89" >> ../sources.txt
           cat ../sources.txt
           test ! -e .build
